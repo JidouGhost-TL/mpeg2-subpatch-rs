@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let coded_by_display = validate_display_map(&syntax, &decoded)?;
     validate_constant_geometry(&decoded)?;
     let geometry = &decoded.first().ok_or("source decoded no frames")?.frame;
-    if geometry.chroma_format != oxideav_mpeg12video::sequence_extension::ChromaFormat::Yuv420 {
+    if geometry.chroma_format != mpeg2_subpatch::ChromaFormat::Yuv420 {
         return Err("raw delta input currently requires 4:2:0 video".into());
     }
     let width = geometry.width;
@@ -115,12 +115,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }));
             if seed_display_frames == 0 {
-                let picture = &syntax.pictures[coded_by_display[display_index]];
+                let picture = &syntax.pictures()[coded_by_display[display_index]];
                 eprintln!(
                     "first active display={} coded_picture={} type={:?} rows={}..={}",
                     display_index,
-                    picture.index,
-                    picture.picture_coding_type,
+                    picture.index(),
+                    picture.picture_coding_type(),
                     config.first_slice,
                     config.last_slice,
                 );

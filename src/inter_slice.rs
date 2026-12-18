@@ -17,8 +17,9 @@ use oxideav_mpeg12video::mpeg2_inverse_scan::inverse_scan_table;
 use oxideav_mpeg12video::mpeg2_macroblock_blocks::{block_component, block_count};
 use oxideav_mpeg12video::pmv::vector_range;
 use oxideav_mpeg12video::sequence_extension::ChromaFormat;
-use oxideav_mpeg12video::stream_writer::write_slice_header;
+use oxideav_mpeg12video::stream_writer::write_slice_header_in;
 
+use crate::limits::quantiser_matrix_is_valid;
 use crate::{EncodeError, FrameBuffer, FrameMotion, PictureCodingType, ReferenceFrames};
 
 /// Picture state needed to rewrite one frame-predicted 4:2:0 inter slice.
@@ -58,9 +59,14 @@ impl InterSliceParams<'static> {
     }
 }
 
-/// Rewrite one complete macroblock row while retaining caller-selected motion.
+/// Rewrite one complete macroblock row using `motions` as initial per-macroblock
+/// candidates.
 ///
-/// `reconstruction` must initially contain the picture produced by the retail
+/// For each macroblock, the encoder evaluates the supplied candidate alongside
+/// legal zero-motion and single-direction alternatives, choosing the candidate
+/// with the lowest prediction squared error against `target`.
+///
+/// `reconstruction` must initially contain the picture produced by the source
 /// slice bytes against the *patched* references. The function overwrites this
 /// row with the samples its returned slice will reconstruct, allowing the
 /// caller to carry the exact patched anchor into the next coded picture.
@@ -144,7 +150,9 @@ fn encode_inter_slice_impl(
     if !params.frame_pred_frame_dct {
         return Err(EncodeError::FieldDct);
     }
-    if params.chroma_format != ChromaFormat::Yuv420
+    if params.width == 0
+        || params.height == 0
+        || params.chroma_format != ChromaFormat::Yuv420
         || target.width != params.width
         || target.height != params.height
         || target.chroma_format != params.chroma_format
@@ -154,7 +162,13 @@ fn encode_inter_slice_impl(
     {
         return Err(EncodeError::Geometry);
     }
-    if params.picture_coding_type == PictureCodingType::Intra {
+    if !quantiser_matrix_is_valid(params.non_intra_weight) {
+        return Err(EncodeError::ZeroQuantiserWeight);
+    }
+    if !matches!(
+        params.picture_coding_type,
+        PictureCodingType::Predictive | PictureCodingType::Bidirectional
+    ) {
         return Err(EncodeError::PictureType);
     }
     let mb_width = params.width.div_ceil(16);
@@ -172,15 +186,17 @@ fn encode_inter_slice_impl(
         });
     }
     let qscale = quantiser_scale(quantiser_scale_code, params.q_scale_type)?;
+    let vertical_size = u32::try_from(params.height).map_err(|_| EncodeError::Geometry)?;
+    let mb_row_u32 = u32::try_from(mb_row).map_err(|_| EncodeError::Geometry)?;
     let mut writer = BitWriter::new();
-    write_slice_header(&mut writer, mb_row as u32, quantiser_scale_code);
+    write_slice_header_in(&mut writer, mb_row_u32, quantiser_scale_code, vertical_size);
     let mut forward_predictor = (0i32, 0i32);
     let mut backward_predictor = (0i32, 0i32);
     let mut previous_coded_motion = None;
     let mut pending_skips = 0usize;
 
-    for (mb_col, &retail_motion) in motions.iter().enumerate() {
-        validate_motion(params.picture_coding_type, retail_motion)?;
+    for (mb_col, &source_motion) in motions.iter().enumerate() {
+        validate_motion_for_macroblock(params, mb_col, mb_row, source_motion)?;
         let (motion, mut encoded) = if select_motions {
             select_macroblock_motion(
                 target,
@@ -189,12 +205,12 @@ fn encode_inter_slice_impl(
                 params,
                 mb_col,
                 mb_row,
-                retail_motion,
+                source_motion,
                 qscale,
             )?
         } else {
             (
-                retail_motion,
+                source_motion,
                 analyse_macroblock(
                     target,
                     reconstruction,
@@ -202,7 +218,7 @@ fn encode_inter_slice_impl(
                     params,
                     mb_col,
                     mb_row,
-                    retail_motion,
+                    source_motion,
                     qscale,
                 )?,
             )
@@ -368,6 +384,9 @@ pub(crate) fn select_inter_slice_motions(
     mb_row: usize,
     motions: &[FrameMotion],
 ) -> Result<Vec<FrameMotion>, EncodeError> {
+    if !quantiser_matrix_is_valid(params.non_intra_weight) {
+        return Err(EncodeError::ZeroQuantiserWeight);
+    }
     let mb_width = params.width.div_ceil(16);
     if motions.len() != mb_width {
         return Err(EncodeError::MotionCount {
@@ -378,7 +397,8 @@ pub(crate) fn select_inter_slice_motions(
     motions
         .iter()
         .enumerate()
-        .map(|(mb_col, &retail)| {
+        .map(|(mb_col, &source_motion)| {
+            validate_motion_for_macroblock(params, mb_col, mb_row, source_motion)?;
             select_macroblock_motion_mode(
                 target,
                 reconstruction,
@@ -386,7 +406,7 @@ pub(crate) fn select_inter_slice_motions(
                 params,
                 mb_col,
                 mb_row,
-                retail,
+                source_motion,
             )
         })
         .collect()
@@ -408,7 +428,7 @@ fn select_macroblock_motion(
     params: InterSliceParams<'_>,
     mb_col: usize,
     mb_row: usize,
-    retail: FrameMotion,
+    source_motion: FrameMotion,
     qscale: u8,
 ) -> Result<(FrameMotion, MacroblockEncoding), EncodeError> {
     let motion = select_macroblock_motion_mode(
@@ -418,7 +438,7 @@ fn select_macroblock_motion(
         params,
         mb_col,
         mb_row,
-        retail,
+        source_motion,
     )?;
     let encoded = analyse_macroblock(
         target,
@@ -441,18 +461,18 @@ fn select_macroblock_motion_mode(
     params: InterSliceParams<'_>,
     mb_col: usize,
     mb_row: usize,
-    retail: FrameMotion,
+    source_motion: FrameMotion,
 ) -> Result<FrameMotion, EncodeError> {
     let zero = crate::MotionVectorPel::new(0, 0);
     let mut candidates = Vec::with_capacity(7);
-    candidates.push(retail);
+    candidates.push(source_motion);
     if params.picture_coding_type == PictureCodingType::Predictive {
         candidates.push(FrameMotion::forward(zero));
     } else {
-        if let Some(forward) = retail.forward {
+        if let Some(forward) = source_motion.forward {
             candidates.push(FrameMotion::forward(forward));
         }
-        if let Some(backward) = retail.backward {
+        if let Some(backward) = source_motion.backward {
             candidates.push(FrameMotion::backward(backward));
         }
         candidates.extend([
@@ -476,7 +496,7 @@ fn select_macroblock_motion_mode(
             best = Some((error, motion));
         }
     }
-    Ok(best.expect("at least the retail motion is a candidate").1)
+    Ok(best.expect("at least the source motion is a candidate").1)
 }
 
 fn prediction_squared_error(
@@ -653,6 +673,38 @@ fn write_macroblock_address_increment(writer: &mut BitWriter, mut increment: usi
     writer.write_u32(u32::from(code), u32::from(bits));
 }
 
+fn validate_motion_for_macroblock(
+    params: InterSliceParams<'_>,
+    mb_col: usize,
+    mb_row: usize,
+    motion: FrameMotion,
+) -> Result<(), EncodeError> {
+    validate_motion(params.picture_coding_type, motion)?;
+    if let Some(forward) = motion.forward {
+        validate_motion_component_range(forward.horizontal, params.forward_f_code_horizontal)?;
+        validate_motion_component_range(forward.vertical, params.forward_f_code_vertical)?;
+    }
+    if let Some(backward) = motion.backward {
+        validate_motion_component_range(backward.horizontal, params.backward_f_code_horizontal)?;
+        validate_motion_component_range(backward.vertical, params.backward_f_code_vertical)?;
+    }
+    if !frame_prediction_is_in_bounds(params.width, params.height, mb_col, mb_row, motion) {
+        return Err(EncodeError::MotionOutOfBounds { mb_col, mb_row });
+    }
+    Ok(())
+}
+
+fn validate_motion_component_range(value: i32, f_code: u8) -> Result<(), EncodeError> {
+    let (low, high, _) = vector_range(f_code)?;
+    if value < low || value > high {
+        return Err(EncodeError::MotionOutOfRange {
+            value: i64::from(value),
+            f_code,
+        });
+    }
+    Ok(())
+}
+
 fn validate_motion(
     picture_type: PictureCodingType,
     motion: FrameMotion,
@@ -706,28 +758,42 @@ fn write_motion(
     horizontal_f_code: u8,
     vertical_f_code: u8,
 ) -> Result<(), EncodeError> {
+    let delta_h = i64::from(horizontal) - i64::from(predictor.0);
+    let delta_v = i64::from(vertical) - i64::from(predictor.1);
     encode_motion_component(
         writer,
-        wrap_delta(horizontal - predictor.0, horizontal_f_code)?,
+        wrap_delta(delta_h, horizontal_f_code)?,
         horizontal_f_code,
     );
     encode_motion_component(
         writer,
-        wrap_delta(vertical - predictor.1, vertical_f_code)?,
+        wrap_delta(delta_v, vertical_f_code)?,
         vertical_f_code,
     );
     *predictor = (horizontal, vertical);
     Ok(())
 }
 
-fn wrap_delta(mut delta: i32, f_code: u8) -> Result<i32, EncodeError> {
+fn wrap_delta(mut delta: i64, f_code: u8) -> Result<i32, EncodeError> {
     let (low, high, range) = vector_range(f_code)?;
+    let low = i64::from(low);
+    let high = i64::from(high);
+    let range = i64::from(range);
     if delta < low {
         delta += range;
     } else if delta > high {
         delta -= range;
     }
-    Ok(delta)
+    if delta < low || delta > high {
+        return Err(EncodeError::MotionOutOfRange {
+            value: delta,
+            f_code,
+        });
+    }
+    i32::try_from(delta).map_err(|_| EncodeError::MotionOutOfRange {
+        value: delta,
+        f_code,
+    })
 }
 
 struct EncodedBlock {
@@ -1103,5 +1169,74 @@ mod tests {
         patched.splice(slice_start..slice_end, replacement);
         assert_eq!(decode(&patched).unwrap()[1].frame, reconstruction);
         assert_eq!(reconstruction, reference);
+    }
+
+    #[test]
+    fn zero_non_intra_quantiser_weight_returns_structured_error() {
+        let frame = FrameBuffer::new(16, 16, ChromaFormat::Yuv420);
+        let mut reconstruction = frame.clone();
+        let mut bad_matrix = DEFAULT_NON_INTRA_WEIGHT;
+        bad_matrix[3][4] = 0;
+        let mut params = InterSliceParams::defaults(PictureCodingType::Predictive, 16, 16);
+        params.non_intra_weight = &bad_matrix;
+        let motions = [FrameMotion::forward(MotionVectorPel::new(0, 0))];
+        assert!(matches!(
+            encode_inter_slice(
+                &frame,
+                &mut reconstruction,
+                ReferenceFrames::forward_only(&frame),
+                params,
+                0,
+                8,
+                &motions,
+            ),
+            Err(EncodeError::ZeroQuantiserWeight)
+        ));
+    }
+
+    #[test]
+    fn out_of_range_and_out_of_bounds_explicit_motions_are_rejected() {
+        let frame = FrameBuffer::new(32, 16, ChromaFormat::Yuv420);
+        let mut reconstruction = frame.clone();
+        let params = InterSliceParams::defaults(PictureCodingType::Predictive, 32, 16);
+
+        // f_code = 1 allows [-16, 15]; 100 is out of f_code range.
+        let out_of_range = [
+            FrameMotion::forward(MotionVectorPel::new(100, 0)),
+            FrameMotion::forward(MotionVectorPel::new(0, 0)),
+        ];
+        assert!(matches!(
+            encode_inter_slice(
+                &frame,
+                &mut reconstruction,
+                ReferenceFrames::forward_only(&frame),
+                params,
+                0,
+                8,
+                &out_of_range,
+            ),
+            Err(EncodeError::MotionOutOfRange { .. })
+        ));
+
+        // -2 half-pel at column 0 points left of x=0 (valid f_code=1, out of picture bounds).
+        let out_of_bounds = [
+            FrameMotion::forward(MotionVectorPel::new(-2, 0)),
+            FrameMotion::forward(MotionVectorPel::new(0, 0)),
+        ];
+        assert!(matches!(
+            encode_inter_slice(
+                &frame,
+                &mut reconstruction,
+                ReferenceFrames::forward_only(&frame),
+                params,
+                0,
+                8,
+                &out_of_bounds,
+            ),
+            Err(EncodeError::MotionOutOfBounds {
+                mb_col: 0,
+                mb_row: 0
+            })
+        ));
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::limits::Limits;
 use crate::start_codes;
 use oxideav_mpeg12video::picture_header::{Mpeg2PictureHeader, PictureCodingType};
 use oxideav_mpeg12video::sequence_extension::Mpeg2Sequence;
@@ -9,11 +10,18 @@ use oxideav_mpeg12video::slice_macroblock_walk::{
 };
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CensusError {
     #[error("invalid MPEG-2 elementary stream: {0}")]
     Bitstream(#[from] oxideav_mpeg12video::Error),
     #[error("MPEG-2 picture at {offset:#x} has no active sequence header")]
     MissingSequence { offset: usize },
+    #[error("MPEG-2 stream exceeds configured {limit} limit ({actual} > {max})")]
+    LimitExceeded {
+        limit: &'static str,
+        actual: usize,
+        max: usize,
+    },
 }
 
 /// The six flags represented by MPEG-2 Tables B-2, B-3, and B-4.
@@ -29,6 +37,7 @@ pub struct MacroblockMode {
 
 /// Syntax coverage observed while fully walking an elementary stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamCensus {
     pub pictures: usize,
     pub intra_pictures: usize,
@@ -46,23 +55,60 @@ pub struct StreamCensus {
 }
 
 /// Fully parse every picture, slice, macroblock, coefficient block, and motion
-/// vector in an MPEG-2 elementary stream, returning an aggregate syntax census.
+/// vector in an MPEG-2 elementary stream, returning an aggregate syntax census,
+/// using [`Limits::default`].
 ///
 /// This is intentionally stricter than a start-code inventory: a stream only
 /// contributes a mode after the block VLCs and reconstructed motion vectors
 /// for that macroblock have also parsed successfully.
 pub fn census(bytes: &[u8]) -> Result<StreamCensus, CensusError> {
+    census_with_limits(bytes, Limits::default())
+}
+
+/// Perform a full syntax census with explicit resource [`Limits`].
+pub fn census_with_limits(bytes: &[u8], limits: Limits) -> Result<StreamCensus, CensusError> {
+    if bytes.len() > limits.max_input_bytes {
+        return Err(CensusError::LimitExceeded {
+            limit: "max_input_bytes",
+            actual: bytes.len(),
+            max: limits.max_input_bytes,
+        });
+    }
     let codes: Vec<_> = start_codes(bytes).collect();
     let mut active_sequence: Option<Mpeg2Sequence> = None;
     let mut result = StreamCensus::default();
 
     for (code_index, &(offset, code)) in codes.iter().enumerate() {
         if code == 0xb3 {
-            active_sequence = Some(Mpeg2Sequence::from_buf(&bytes[offset..])?);
+            let sequence = Mpeg2Sequence::from_buf(&bytes[offset..])?;
+            let width = usize::from(sequence.horizontal_size);
+            let height = usize::from(sequence.vertical_size);
+            if width > limits.max_width {
+                return Err(CensusError::LimitExceeded {
+                    limit: "max_width",
+                    actual: width,
+                    max: limits.max_width,
+                });
+            }
+            if height > limits.max_height {
+                return Err(CensusError::LimitExceeded {
+                    limit: "max_height",
+                    actual: height,
+                    max: limits.max_height,
+                });
+            }
+            active_sequence = Some(sequence);
             continue;
         }
         if code != 0x00 {
             continue;
+        }
+        if result.pictures >= limits.max_pictures {
+            return Err(CensusError::LimitExceeded {
+                limit: "max_pictures",
+                actual: result.pictures + 1,
+                max: limits.max_pictures,
+            });
         }
         let sequence = active_sequence
             .as_ref()
@@ -92,6 +138,13 @@ pub fn census(bytes: &[u8]) -> Result<StreamCensus, CensusError> {
             .filter(|(_, code)| (1..=0xaf).contains(code))
             .copied()
             .collect();
+        if result.slices.saturating_add(slice_codes.len()) > limits.max_slices {
+            return Err(CensusError::LimitExceeded {
+                limit: "max_slices",
+                actual: result.slices.saturating_add(slice_codes.len()),
+                max: limits.max_slices,
+            });
+        }
         for (slice_index, (slice_at, _)) in slice_codes.iter().enumerate() {
             let next = slice_codes
                 .get(slice_index + 1)

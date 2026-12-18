@@ -28,6 +28,20 @@ impl DeltaPlane {
         })
     }
 
+    /// Allocate a zero-initialised plane of `width * height` samples, returning
+    /// `None` if the dimensions overflow `usize` or allocation fails.
+    pub fn try_zero(width: usize, height: usize) -> Option<Self> {
+        let len = width.checked_mul(height)?;
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(len).ok()?;
+        samples.resize(len, 0);
+        Some(Self {
+            width,
+            height,
+            samples,
+        })
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }
@@ -49,7 +63,12 @@ impl DeltaPlane {
     }
 }
 
-/// Per-component decoded-picture difference `target - retail`.
+/// Per-component decoded-picture difference `target - source`.
+///
+/// Note on geometry: [`FrameDelta::between`] preserves the underlying
+/// [`FrameBuffer`] plane dimensions (which may include macroblock padding),
+/// whereas [`FrameDelta::try_zero`] and [`FrameDelta::zero`] construct planes
+/// of the supplied visible dimensions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameDelta {
     pub width: usize,
@@ -78,23 +97,35 @@ impl FrameDelta {
         })
     }
 
-    pub fn zero(width: usize, height: usize, chroma_format: ChromaFormat) -> Self {
+    /// Construct a zero [`FrameDelta`] for the given visible dimensions and
+    /// chroma format, returning `None` if dimension arithmetic overflows or
+    /// allocation fails.
+    pub fn try_zero(width: usize, height: usize, chroma_format: ChromaFormat) -> Option<Self> {
         let (shift_x, shift_y) = chroma_shift(chroma_format);
-        let chroma_width = (width + (1usize << shift_x) - 1) >> shift_x;
-        let chroma_height = (height + (1usize << shift_y) - 1) >> shift_y;
-        let zero_plane = |width, height| DeltaPlane {
-            width,
-            height,
-            samples: vec![0; width * height],
-        };
-        Self {
+        let round_x = (1usize << shift_x) - 1;
+        let round_y = (1usize << shift_y) - 1;
+        let chroma_width = width.checked_add(round_x)? >> shift_x;
+        let chroma_height = height.checked_add(round_y)? >> shift_y;
+        Some(Self {
             width,
             height,
             chroma_format,
-            y: zero_plane(width, height),
-            cb: zero_plane(chroma_width, chroma_height),
-            cr: zero_plane(chroma_width, chroma_height),
-        }
+            y: DeltaPlane::try_zero(width, height)?,
+            cb: DeltaPlane::try_zero(chroma_width, chroma_height)?,
+            cr: DeltaPlane::try_zero(chroma_width, chroma_height)?,
+        })
+    }
+
+    /// Construct a zero [`FrameDelta`] for the given visible dimensions and
+    /// chroma format.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `width * height` overflows `usize` or allocation fails. Prefer
+    /// [`FrameDelta::try_zero`] for untrusted dimensions.
+    pub fn zero(width: usize, height: usize, chroma_format: ChromaFormat) -> Self {
+        Self::try_zero(width, height, chroma_format)
+            .expect("FrameDelta::zero dimensions overflow or allocation failed")
     }
 
     pub fn is_zero(&self) -> bool {
@@ -104,21 +135,21 @@ impl FrameDelta {
 
 /// Calculate the additive residual correction for one decoded sample.
 ///
-/// If retail reconstruction is `R = P(R_ref) + E`, the desired picture is
+/// If the original reconstruction is `R = P(R_ref) + E`, the desired picture is
 /// `T = R + delta`, and the rewritten picture predicts from the already
 /// modified reference `T_ref`, then the new residual is:
 ///
 /// `E' = E + delta + P(R_ref) - P(T_ref)`.
 ///
-/// Evaluating both predictions and subtracting them here, instead of assuming
-/// a perfectly linear motion-compensation operator, retains MPEG-2's integer
-/// half-pel and bidirectional rounding exactly. This is the spatial-domain
-/// form of equations (8) and (9) in Jianhao Meng and Shih-Fu Chang,
+/// Evaluating both predictions and subtracting them in `i32` avoids `i16`
+/// overflow for arbitrary inputs and retains MPEG-2's integer half-pel and
+/// bidirectional rounding exactly. This is the spatial-domain form of
+/// equations (8) and (9) in Jianhao Meng and Shih-Fu Chang,
 /// "Embedding Visible Video Watermarks in the Compressed Domain," ICIP 1998,
 /// pp. 474-477: <https://www.ee.columbia.edu/ln/dvmm/publications/98/icip98-jmeng.pdf>
 #[inline]
-pub fn correction_sample(current_delta: i16, retail_prediction: u8, patched_prediction: u8) -> i16 {
-    current_delta + i16::from(retail_prediction) - i16::from(patched_prediction)
+pub fn correction_sample(current_delta: i16, source_prediction: u8, patched_prediction: u8) -> i32 {
+    i32::from(current_delta) + i32::from(source_prediction) - i32::from(patched_prediction)
 }
 
 #[cfg(test)]
@@ -141,6 +172,24 @@ mod tests {
     }
 
     #[test]
+    fn correction_sample_does_not_overflow_at_i16_extremes() {
+        assert_eq!(
+            correction_sample(i16::MAX, 255, 0),
+            i32::from(i16::MAX) + 255
+        );
+        assert_eq!(
+            correction_sample(i16::MIN, 0, 255),
+            i32::from(i16::MIN) - 255
+        );
+    }
+
+    #[test]
+    fn frame_delta_try_zero_rejects_overflowing_dimensions() {
+        assert!(FrameDelta::try_zero(usize::MAX, 2, ChromaFormat::Yuv420).is_none());
+        assert!(FrameDelta::try_zero(1 << 40, 1 << 40, ChromaFormat::Yuv420).is_none());
+    }
+
+    #[test]
     fn frame_delta_tracks_all_components() {
         let mut source = FrameBuffer::new(16, 16, ChromaFormat::Yuv420);
         let mut target = source.clone();
@@ -152,6 +201,8 @@ mod tests {
         assert_eq!(delta.cb.get(1, 2), Some(7));
         assert_eq!(delta.cr.get(1, 2), Some(0));
         assert!(!delta.is_zero());
-        assert!(FrameDelta::zero(16, 16, ChromaFormat::Yuv420).is_zero());
+        assert!(FrameDelta::try_zero(16, 16, ChromaFormat::Yuv420)
+            .unwrap()
+            .is_zero());
     }
 }

@@ -9,14 +9,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let census = mpeg2_subpatch::census(&bytes)?;
     println!("{census:#?}");
     let syntax = mpeg2_subpatch::parse_syntax(&bytes)?;
-    let compatible = syntax
-        .pictures
+    let compatible_pictures = syntax
+        .pictures()
         .iter()
-        .flat_map(|picture| &picture.slices)
-        .filter(|slice| slice.frame_motions.is_some())
+        .filter(|picture| picture.is_writer_compatible())
         .count();
+    let compatible_slices: usize = syntax
+        .pictures()
+        .iter()
+        .filter(|picture| picture.is_writer_compatible())
+        .map(|picture| picture.slices().len())
+        .sum();
     println!(
-        "writer-compatible frame slices: {compatible}/{}",
+        "writer-compatible pictures: {compatible_pictures}/{}",
+        syntax.pictures().len()
+    );
+    println!(
+        "writer-compatible frame slices: {compatible_slices}/{}",
         census.slices
     );
     Ok(())

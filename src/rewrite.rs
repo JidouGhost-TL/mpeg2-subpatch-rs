@@ -1,47 +1,65 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use oxideav_mpeg12video::frame_assembly::{decode_intra_picture_with_matrices, IntraPictureParams};
 use oxideav_mpeg12video::inter_reconstruction::ReferenceFrames;
-use oxideav_mpeg12video::picture_header::{PictureCodingType, PictureStructure};
+use oxideav_mpeg12video::picture_header::PictureCodingType;
 use oxideav_mpeg12video::picture_reconstruction::{
     decode_inter_picture_with_matrices, PicturePredictionParams,
 };
 use oxideav_mpeg12video::quant_matrix_extension::QuantiserMatrixState;
 
 use crate::inter_slice::{encode_inter_slice_with_selected_motions, select_inter_slice_motions};
+use crate::limits::{coded_mb_rows, Limits};
+use crate::syntax::{validate_display_bijection, validate_writer_picture, WriterProfileError};
 use crate::{
-    encode_intra_slice, parse_syntax, EncodeError, FrameBuffer, FrameMotion, InterSliceParams,
-    IntraSliceParams, StreamSyntax, SyntaxError,
+    encode_intra_slice, parse_syntax_with_limits, EncodeError, FrameBuffer, FrameMotion,
+    InterSliceParams, IntraSliceParams, PictureSyntax, SliceSyntax, StreamSyntax, SyntaxError,
 };
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RewriteError {
     #[error(transparent)]
     Syntax(#[from] SyntaxError),
     #[error(transparent)]
     Encode(#[from] EncodeError),
+    #[error(transparent)]
+    Profile(#[from] WriterProfileError),
+    #[error("supplied StreamSyntax does not match the source elementary stream: {reason}")]
+    InvalidSyntax { reason: String },
     #[error("MPEG-2 picture {picture} {stage} reconstruction failed: {source}")]
     Picture {
         picture: usize,
         stage: &'static str,
         source: oxideav_mpeg12video::Error,
     },
+    #[error(
+        "MPEG-2 picture {picture} {stage} reconstruction covered {placed} macroblocks, expected {expected}"
+    )]
+    IncompleteSliceCoverage {
+        picture: usize,
+        stage: &'static str,
+        placed: usize,
+        expected: usize,
+    },
     #[error("target has {actual} frames; source has {expected}")]
     FrameCount { actual: usize, expected: usize },
-    #[error("MPEG-2 GOP rewrite budget exceeds the addressable stream size")]
+    #[error("invalid or duplicate MPEG-2 GOP budget {extra_bytes} for GOP {gop_index}")]
+    InvalidGopBudget {
+        gop_index: usize,
+        extra_bytes: usize,
+    },
+    #[error("MPEG-2 GOP rewrite budget exceeds the addressable stream size or configured limit")]
     GopBudgetOverflow,
     #[error(
         "MPEG-2 GOP budget donor picture {picture} does not end in {bytes} zero stuffing bytes"
     )]
     GopBudgetLayout { picture: usize, bytes: usize },
     #[error("picture {picture} maps to missing display frame {display}")]
-    DisplayMap { picture: usize, display: u64 },
-    #[error("picture {picture} is outside the progressive frame-picture writer profile")]
-    UnsupportedPicture { picture: usize },
-    #[error("picture {picture} slice row {row} has no frame-motion expansion")]
-    UnsupportedMotion { picture: usize, row: usize },
+    DisplayMap { picture: usize, display: usize },
     #[error(
-        "picture {picture} row {row} needs at least {required} bytes, exceeding its {allocation}-byte retail carrier"
+        "picture {picture} row {row} needs at least {required} bytes, exceeding its {allocation}-byte carrier"
     )]
     CarrierOverflow {
         picture: usize,
@@ -67,6 +85,7 @@ pub enum RewriteError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RewriteReport {
     pub pictures: usize,
     pub rewritten_pictures: usize,
@@ -74,22 +93,27 @@ pub struct RewriteReport {
     pub full_picture_fallbacks: usize,
     pub carrier_bytes: usize,
     pub encoded_bytes: usize,
+    /// Number of bytes differing between the final output stream and the
+    /// baseline stream (the original source when `gop_expansions` is empty, or
+    /// the zero-stuffed expanded baseline when GOP expansions were applied).
     pub changed_bytes: usize,
     /// Pictures retained byte-for-byte because no legal rewrite fit their
-    /// fixed retail carrier, in coded order. These are explicit quality
-    /// omissions, not silent rewrite successes.
+    /// fixed carrier, in coded order. These are explicit quality omissions,
+    /// not silent rewrite successes.
     pub omitted_pictures: Vec<OmittedPicture>,
-    /// Retail GOP padding made available to particular coded pictures before
-    /// the final rewrite pass. The elementary stream grows by these amounts;
-    /// a container writer must consume an equal amount of system-layer
-    /// padding from the corresponding GOPs.
+    /// GOP padding inserted before the final rewrite pass, ordered by ascending
+    /// `source_insert_at`.
+    ///
+    /// The elementary stream grows by the sum of `extra_bytes`; a container
+    /// writer must consume an equal amount of system-layer padding from the
+    /// corresponding GOPs.
     pub gop_expansions: Vec<GopExpansion>,
-    /// Exact source-stream carriers overwritten by the rewrite, in coded order.
+    /// Exact output-stream carriers overwritten by the rewrite, in coded order.
     ///
     /// A container patcher must apply every entry. In particular, the ledger
     /// includes prediction-closure rows which were not in the caller's initial
     /// subtitle selection and whole-picture fallbacks whose narrow bands could
-    /// not fit their retail allocations.
+    /// not fit their original allocations.
     pub carriers: Vec<RewriteCarrier>,
 }
 
@@ -101,28 +125,42 @@ pub struct GopBudget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GopExpansion {
     pub gop_index: usize,
     pub picture_index: usize,
-    pub insert_at: usize,
+    /// Byte offset in the original (pre-expansion) source stream where
+    /// `extra_bytes` of zero stuffing are inserted.
+    pub source_insert_at: usize,
+    /// Byte offset in the final (post-expansion) output stream where the
+    /// inserted zero stuffing begins.
+    pub output_insert_at: usize,
     pub extra_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OmittedPicture {
     pub picture_index: usize,
     pub display_index: usize,
     pub allocation_bytes: usize,
+    /// Minimum encoded size observed across all evaluated quantiser candidates.
     pub minimum_encoded_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RewriteCarrier {
     pub picture_index: usize,
     pub display_index: usize,
     pub first_mb_row: usize,
     pub last_mb_row: usize,
-    pub source_range: std::ops::Range<usize>,
+    /// Byte range in `RewrittenStream::bytes` overwritten by this carrier.
+    ///
+    /// When `RewriteReport::gop_expansions` is empty, this equals the exact
+    /// byte range in the original source stream. When GOP expansions are
+    /// present, coordinates are in the expanded output stream.
+    pub output_range: Range<usize>,
     pub encoded_bytes: usize,
     pub full_picture_fallback: bool,
     /// Slice quantiser-scale codes in vertical-position order.
@@ -154,17 +192,17 @@ pub struct ForcedSliceRow {
 /// <https://www.ee.columbia.edu/ln/dvmm/publications/98/icip98-jmeng.pdf>
 /// We evaluate the MPEG predictions exactly and encode the desired frame
 /// against the already-patched references. Rewritten macroblocks compare the
-/// retail motion with legal zero/one-direction alternatives, which prevents a
+/// source motion with legal zero/one-direction alternatives, which prevents a
 /// future subtitled B-picture anchor leaking into a clean transition frame.
 pub fn rewrite_display_frames(
     source: &[u8],
     desired_display_frames: &[FrameBuffer],
 ) -> Result<RewrittenStream, RewriteError> {
-    let syntax = parse_syntax(source)?;
+    let syntax = parse_syntax_with_limits(source, Limits::default())?;
     rewrite_display_frames_with_syntax(source, &syntax, desired_display_frames)
 }
 
-/// Rewrite with a syntax tree already obtained from [`parse_syntax`].
+/// Rewrite with a syntax tree already obtained from [`crate::parse_syntax`].
 /// This avoids repeating the full coefficient and motion-vector walk in
 /// tools that also need picture metadata to construct their target frames.
 pub fn rewrite_display_frames_with_syntax(
@@ -175,15 +213,35 @@ pub fn rewrite_display_frames_with_syntax(
     rewrite_display_frames_with_forced_rows(source, syntax, desired_display_frames, &[])
 }
 
-/// Rewrite desired differences plus caller-selected carrier rows. Forced rows
-/// let a sparse edit borrow the complete byte budget of a logical slice band;
-/// rows whose desired pixels equal retail are still encoded toward retail.
+/// Rewrite desired differences plus caller-selected carrier rows using
+/// [`Limits::default`]. Forced rows let a sparse edit borrow the complete byte
+/// budget of a logical slice band; rows whose desired pixels equal the original
+/// reconstruction are still encoded toward the original pixels.
 pub fn rewrite_display_frames_with_forced_rows(
     source: &[u8],
     syntax: &StreamSyntax,
     desired_display_frames: &[FrameBuffer],
     forced_rows: &[ForcedSliceRow],
 ) -> Result<RewrittenStream, RewriteError> {
+    rewrite_display_frames_with_forced_rows_and_limits(
+        source,
+        syntax,
+        desired_display_frames,
+        forced_rows,
+        Limits::default(),
+    )
+}
+
+/// Rewrite desired differences plus caller-selected carrier rows with explicit
+/// resource [`Limits`].
+pub fn rewrite_display_frames_with_forced_rows_and_limits(
+    source: &[u8],
+    syntax: &StreamSyntax,
+    desired_display_frames: &[FrameBuffer],
+    forced_rows: &[ForcedSliceRow],
+    limits: Limits,
+) -> Result<RewrittenStream, RewriteError> {
+    validate_source_and_syntax(source, syntax)?;
     if desired_display_frames.len() != syntax.pictures.len() {
         return Err(RewriteError::FrameCount {
             actual: desired_display_frames.len(),
@@ -203,22 +261,18 @@ pub fn rewrite_display_frames_with_forced_rows(
     let forced_rows: BTreeSet<_> = forced_rows.iter().copied().collect();
 
     for picture in &syntax.pictures {
-        if picture.extension.picture_structure != PictureStructure::Frame
-            || !picture.extension.frame_pred_frame_dct
-        {
-            return Err(RewriteError::UnsupportedPicture {
-                picture: picture.index,
-            });
-        }
+        validate_writer_picture(picture)?;
         let desired =
             desired_display_frames
                 .get(picture.display_index)
                 .ok_or(RewriteError::DisplayMap {
                     picture: picture.index,
-                    display: picture.display_index as u64,
+                    display: picture.display_index,
                 })?;
         let params = intra_params(picture);
         let matrices = quantiser_matrices(picture);
+        let expected_mbs = picture.width.div_ceil(16)
+            * coded_mb_rows(picture.height, picture.progressive_sequence);
         let picture_bytes = &output[picture.decode_range.clone()];
         let references = match picture.picture_coding_type {
             PictureCodingType::Intra => ReferenceFrames {
@@ -244,21 +298,17 @@ pub fn rewrite_display_frames_with_forced_rows(
                         picture: picture.index,
                     })?,
             ),
-            PictureCodingType::DcIntra => {
-                return Err(RewriteError::UnsupportedPicture {
-                    picture: picture.index,
-                });
-            }
+            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
         };
-        let mut reconstruction = match picture.picture_coding_type {
+        let (mut reconstruction, placed) = match picture.picture_coding_type {
             PictureCodingType::Intra => {
-                decode_intra_picture_with_matrices(picture_bytes, params, &matrices)
-                    .map_err(|source| RewriteError::Picture {
+                decode_intra_picture_with_matrices(picture_bytes, params, &matrices).map_err(
+                    |source| RewriteError::Picture {
                         picture: picture.index,
                         stage: "source",
                         source,
-                    })?
-                    .0
+                    },
+                )?
             }
             PictureCodingType::Predictive | PictureCodingType::Bidirectional => {
                 decode_inter_picture_with_matrices(
@@ -272,10 +322,18 @@ pub fn rewrite_display_frames_with_forced_rows(
                     stage: "source",
                     source,
                 })?
-                .0
             }
-            PictureCodingType::DcIntra => unreachable!("picture type was rejected above"),
+            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
         };
+        if placed != expected_mbs {
+            return Err(RewriteError::IncompleteSliceCoverage {
+                picture: picture.index,
+                stage: "source",
+                placed,
+                expected: expected_mbs,
+            });
+        }
+
         let rows: Vec<_> = picture
             .slices
             .iter()
@@ -286,10 +344,20 @@ pub fn rewrite_display_frames_with_forced_rows(
                 }) || row_differs(&reconstruction, desired, slice.mb_row)
             })
             .collect();
-        if !rows.is_empty() {
-            rewritten_pictures += 1;
+
+        // Fast path: unchanged picture needs no backup, rewrite, or replay decode.
+        if rows.is_empty() {
+            rotate_anchors(
+                picture.picture_coding_type,
+                reconstruction,
+                &mut forward_anchor,
+                &mut backward_anchor,
+            );
+            continue;
         }
-        let mut groups: Vec<Vec<&crate::SliceSyntax>> = Vec::new();
+
+        rewritten_pictures += 1;
+        let mut groups: Vec<Vec<&SliceSyntax>> = Vec::new();
         for slice in rows {
             if groups
                 .last()
@@ -327,6 +395,7 @@ pub fn rewrite_display_frames_with_forced_rows(
                 Err(error) => return Err(error),
             }
         }
+        let mut picture_omitted = false;
         if overflowed {
             output[picture.range.clone()].copy_from_slice(&picture_backup);
             reconstruction = reconstruction_backup;
@@ -343,12 +412,13 @@ pub fn rewrite_display_frames_with_forced_rows(
                         &reconstruction,
                         references,
                         &all_slices,
+                        limits.max_dp_states,
                     )
                 }
                 PictureCodingType::Intra => {
                     encode_slice_group(picture, desired, &reconstruction, references, &all_slices)
                 }
-                PictureCodingType::DcIntra => unreachable!("picture type was rejected above"),
+                PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
             };
             let encoded = match encoded {
                 Ok(encoded) => Some(encoded),
@@ -357,7 +427,7 @@ pub fn rewrite_display_frames_with_forced_rows(
                     required,
                     ..
                 }) => {
-                    // The retail bytes are the only representation guaranteed
+                    // The original bytes are the only representation guaranteed
                     // to fit a fixed carrier this small. Keep them and carry
                     // their exact reconstruction forward, making the one-frame
                     // quality omission explicit in the report. This is the
@@ -367,6 +437,7 @@ pub fn rewrite_display_frames_with_forced_rows(
                     // be represented in the available channel, propagate the
                     // actual decoded state into the following correction.
                     rewritten_pictures -= 1;
+                    picture_omitted = true;
                     omitted_pictures.push(OmittedPicture {
                         picture_index: picture.index,
                         display_index: picture.display_index,
@@ -388,16 +459,26 @@ pub fn rewrite_display_frames_with_forced_rows(
             }
         }
 
+        if picture_omitted {
+            rotate_anchors(
+                picture.picture_coding_type,
+                reconstruction,
+                &mut forward_anchor,
+                &mut backward_anchor,
+            );
+            continue;
+        }
+
         let replay_bytes = &output[picture.decode_range.clone()];
-        let replay = match picture.picture_coding_type {
+        let (replay, replay_placed) = match picture.picture_coding_type {
             PictureCodingType::Intra => {
-                decode_intra_picture_with_matrices(replay_bytes, params, &matrices)
-                    .map_err(|source| RewriteError::Picture {
+                decode_intra_picture_with_matrices(replay_bytes, params, &matrices).map_err(
+                    |source| RewriteError::Picture {
                         picture: picture.index,
                         stage: "rewritten",
                         source,
-                    })?
-                    .0
+                    },
+                )?
             }
             PictureCodingType::Predictive | PictureCodingType::Bidirectional => {
                 decode_inter_picture_with_matrices(
@@ -411,10 +492,17 @@ pub fn rewrite_display_frames_with_forced_rows(
                     stage: "rewritten",
                     source,
                 })?
-                .0
             }
-            PictureCodingType::DcIntra => unreachable!("picture type was rejected above"),
+            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
         };
+        if replay_placed != expected_mbs {
+            return Err(RewriteError::IncompleteSliceCoverage {
+                picture: picture.index,
+                stage: "rewritten",
+                placed: replay_placed,
+                expected: expected_mbs,
+            });
+        }
         if picture.picture_coding_type != PictureCodingType::Intra {
             if let Some((plane, x, y, encoder, decoder)) =
                 first_frame_difference(&reconstruction, &replay)
@@ -430,14 +518,12 @@ pub fn rewrite_display_frames_with_forced_rows(
             }
         }
 
-        match picture.picture_coding_type {
-            PictureCodingType::Intra | PictureCodingType::Predictive => {
-                forward_anchor = backward_anchor.take();
-                backward_anchor = Some(replay);
-            }
-            PictureCodingType::Bidirectional => {}
-            PictureCodingType::DcIntra => unreachable!("picture type was rejected above"),
-        }
+        rotate_anchors(
+            picture.picture_coding_type,
+            replay,
+            &mut forward_anchor,
+            &mut backward_anchor,
+        );
     }
     let changed_bytes = source
         .iter()
@@ -461,9 +547,62 @@ pub fn rewrite_display_frames_with_forced_rows(
     })
 }
 
-/// Retry fixed-picture overflows against the unused byte budget of their GOP.
+fn rotate_anchors(
+    coding_type: PictureCodingType,
+    frame: FrameBuffer,
+    forward_anchor: &mut Option<FrameBuffer>,
+    backward_anchor: &mut Option<FrameBuffer>,
+) {
+    match coding_type {
+        PictureCodingType::Intra | PictureCodingType::Predictive => {
+            *forward_anchor = backward_anchor.take();
+            *backward_anchor = Some(frame);
+        }
+        PictureCodingType::Bidirectional => {}
+        PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
+    }
+}
+
+fn validate_source_and_syntax(source: &[u8], syntax: &StreamSyntax) -> Result<(), RewriteError> {
+    if !syntax.matches_source(source) {
+        return Err(RewriteError::InvalidSyntax {
+            reason: format!(
+                "source stream ({} bytes) does not match parsed StreamSyntax ({} bytes)",
+                source.len(),
+                syntax.source_len
+            ),
+        });
+    }
+    for picture in &syntax.pictures {
+        if picture.range.start > picture.range.end
+            || picture.range.end > source.len()
+            || picture.decode_range.start > picture.decode_range.end
+            || picture.decode_range.end > source.len()
+        {
+            return Err(RewriteError::InvalidSyntax {
+                reason: format!("picture {} range is outside source buffer", picture.index),
+            });
+        }
+        for slice in &picture.slices {
+            if slice.range.start > slice.range.end || slice.range.end > source.len() {
+                return Err(RewriteError::InvalidSyntax {
+                    reason: format!(
+                        "picture {} slice row {} range is outside source buffer",
+                        picture.index, slice.mb_row
+                    ),
+                });
+            }
+        }
+    }
+    let display_indices: Vec<_> = syntax.pictures.iter().map(|p| p.display_index).collect();
+    validate_display_bijection(&display_indices)?;
+    Ok(())
+}
+
+/// Retry fixed-picture overflows against the unused byte budget of their GOP,
+/// using [`Limits::default`].
 ///
-/// The first pass deliberately uses the retail picture boundaries. For every
+/// The first pass deliberately uses the original picture boundaries. For every
 /// GOP that reports an omission, the second pass inserts that GOP's available
 /// system-layer padding immediately before the first omitted picture boundary.
 /// Zero-byte start-code stuffing makes those bytes part of that picture's
@@ -477,22 +616,60 @@ pub fn rewrite_display_frames_with_gop_budgets(
     forced_rows: &[ForcedSliceRow],
     budgets: &[GopBudget],
 ) -> Result<RewrittenStream, RewriteError> {
-    let first = rewrite_display_frames_with_forced_rows(
+    rewrite_display_frames_with_gop_budgets_and_limits(
         source,
         syntax,
         desired_display_frames,
         forced_rows,
+        budgets,
+        Limits::default(),
+    )
+}
+
+/// Retry fixed-picture overflows against GOP budgets with explicit [`Limits`].
+pub fn rewrite_display_frames_with_gop_budgets_and_limits(
+    source: &[u8],
+    syntax: &StreamSyntax,
+    desired_display_frames: &[FrameBuffer],
+    forced_rows: &[ForcedSliceRow],
+    budgets: &[GopBudget],
+    limits: Limits,
+) -> Result<RewrittenStream, RewriteError> {
+    // Validate budgets up front consistently with GopBudgetManifest, even if
+    // the first pass happens to have no omitted pictures.
+    let mut budget_by_gop = BTreeMap::new();
+    let mut total_budget = 0usize;
+    for budget in budgets {
+        if budget.extra_bytes == 0
+            || budget_by_gop
+                .insert(budget.gop_index, budget.extra_bytes)
+                .is_some()
+        {
+            return Err(RewriteError::InvalidGopBudget {
+                gop_index: budget.gop_index,
+                extra_bytes: budget.extra_bytes,
+            });
+        }
+        total_budget = total_budget
+            .checked_add(budget.extra_bytes)
+            .ok_or(RewriteError::GopBudgetOverflow)?;
+    }
+    if total_budget > limits.max_gop_expansion_bytes {
+        return Err(RewriteError::GopBudgetOverflow);
+    }
+
+    let first = rewrite_display_frames_with_forced_rows_and_limits(
+        source,
+        syntax,
+        desired_display_frames,
+        forced_rows,
+        limits,
     )?;
-    if first.report.omitted_pictures.is_empty() || budgets.is_empty() {
+    if first.report.omitted_pictures.is_empty() || budget_by_gop.is_empty() {
         return Ok(first);
     }
 
-    let budget_by_gop: std::collections::BTreeMap<_, _> = budgets
-        .iter()
-        .filter(|budget| budget.extra_bytes != 0)
-        .map(|budget| (budget.gop_index, budget.extra_bytes))
-        .collect();
-    let mut expansion_by_gop = std::collections::BTreeMap::new();
+    let mut expansion_by_gop = BTreeMap::new();
     for omitted in &first.report.omitted_pictures {
         let picture = &syntax.pictures[omitted.picture_index];
         if expansion_by_gop.contains_key(&picture.gop_index) {
@@ -501,12 +678,12 @@ pub fn rewrite_display_frames_with_gop_budgets(
         if let Some(&extra_bytes) = budget_by_gop.get(&picture.gop_index) {
             expansion_by_gop.insert(
                 picture.gop_index,
-                GopExpansion {
-                    gop_index: picture.gop_index,
-                    picture_index: picture.index,
-                    insert_at: picture.range.end,
+                (
+                    picture.gop_index,
+                    picture.index,
+                    picture.range.end,
                     extra_bytes,
-                },
+                ),
             );
         }
     }
@@ -515,31 +692,46 @@ pub fn rewrite_display_frames_with_gop_budgets(
     }
 
     let mut expansions: Vec<_> = expansion_by_gop.into_values().collect();
-    expansions.sort_by_key(|expansion| expansion.insert_at);
-    let added = expansions.iter().try_fold(0usize, |total, expansion| {
-        total
-            .checked_add(expansion.extra_bytes)
-            .ok_or(RewriteError::GopBudgetOverflow)
-    })?;
-    let mut expanded = Vec::with_capacity(source.len().saturating_add(added));
+    expansions.sort_by_key(|&(_, _, source_insert_at, _)| source_insert_at);
+    let added = expansions
+        .iter()
+        .try_fold(0usize, |total, &(_, _, _, extra_bytes)| {
+            total
+                .checked_add(extra_bytes)
+                .ok_or(RewriteError::GopBudgetOverflow)
+        })?;
+    if added > limits.max_gop_expansion_bytes {
+        return Err(RewriteError::GopBudgetOverflow);
+    }
+    let total_len = source
+        .len()
+        .checked_add(added)
+        .ok_or(RewriteError::GopBudgetOverflow)?;
+    let mut expanded = Vec::new();
+    expanded
+        .try_reserve_exact(total_len)
+        .map_err(|_| RewriteError::GopBudgetOverflow)?;
     let mut cursor = 0usize;
-    for expansion in &expansions {
-        expanded.extend_from_slice(&source[cursor..expansion.insert_at]);
-        expanded.resize(expanded.len() + expansion.extra_bytes, 0);
-        cursor = expansion.insert_at;
+    for &(_, _, source_insert_at, extra_bytes) in &expansions {
+        expanded.extend_from_slice(&source[cursor..source_insert_at]);
+        expanded.extend(std::iter::repeat_n(0u8, extra_bytes));
+        cursor = source_insert_at;
     }
     expanded.extend_from_slice(&source[cursor..]);
 
-    let mut allocation_by_picture: std::collections::BTreeMap<_, _> = expansions
+    let mut allocation_by_picture: BTreeMap<usize, usize> = expansions
         .iter()
-        .map(|expansion| (expansion.picture_index, expansion.extra_bytes))
+        .map(|&(_, picture_index, _, extra_bytes)| (picture_index, extra_bytes))
         .collect();
-    let mut expanded_syntax = parse_syntax(&expanded)?;
-    let mut rewritten = rewrite_display_frames_with_forced_rows(
+    let mut parse_limits = limits;
+    parse_limits.max_input_bytes = parse_limits.max_input_bytes.max(expanded.len());
+    let mut expanded_syntax = parse_syntax_with_limits(&expanded, parse_limits)?;
+    let mut rewritten = rewrite_display_frames_with_forced_rows_and_limits(
         &expanded,
         &expanded_syntax,
         desired_display_frames,
         forced_rows,
+        limits,
     )?;
     // An expanded anchor can consume almost its entire GOP donation and make
     // a following transition B-picture newly require a few bytes. Move only
@@ -565,27 +757,32 @@ pub fn rewrite_display_frames_with_gop_budgets(
         *allocation_by_picture
             .entry(transfer.recipient_picture)
             .or_default() += transfer.bytes;
-        expanded_syntax = parse_syntax(&expanded)?;
-        rewritten = rewrite_display_frames_with_forced_rows(
+        expanded_syntax = parse_syntax_with_limits(&expanded, parse_limits)?;
+        rewritten = rewrite_display_frames_with_forced_rows_and_limits(
             &expanded,
             &expanded_syntax,
             desired_display_frames,
             forced_rows,
+            limits,
         )?;
     }
-    rewritten.report.gop_expansions = allocation_by_picture
+    let mut final_expansions: Vec<_> = allocation_by_picture
         .into_iter()
         .filter(|(_, extra_bytes)| *extra_bytes != 0)
         .map(|(picture_index, extra_bytes)| {
-            let picture = &expanded_syntax.pictures[picture_index];
+            let source_picture = &syntax.pictures[picture_index];
+            let expanded_picture = &expanded_syntax.pictures[picture_index];
             GopExpansion {
-                gop_index: picture.gop_index,
+                gop_index: expanded_picture.gop_index,
                 picture_index,
-                insert_at: picture.range.end - extra_bytes,
+                source_insert_at: source_picture.range.end,
+                output_insert_at: expanded_picture.range.end - extra_bytes,
                 extra_bytes,
             }
         })
         .collect();
+    final_expansions.sort_by_key(|expansion| expansion.source_insert_at);
+    rewritten.report.gop_expansions = final_expansions;
     Ok(rewritten)
 }
 
@@ -600,7 +797,7 @@ fn plan_gop_budget_transfer(
     expanded: &[u8],
     syntax: &StreamSyntax,
     report: &RewriteReport,
-    allocation_by_picture: &std::collections::BTreeMap<usize, usize>,
+    allocation_by_picture: &BTreeMap<usize, usize>,
 ) -> Option<GopBudgetTransfer> {
     for omitted in &report.omitted_pictures {
         let needed = omitted
@@ -620,9 +817,9 @@ fn plan_gop_budget_transfer(
                 .iter()
                 .filter(|carrier| {
                     carrier.picture_index == donor_picture
-                        && carrier.source_range.end == donor.range.end
+                        && carrier.output_range.end == donor.range.end
                 })
-                .map(|carrier| carrier.source_range.len() - carrier.encoded_bytes)
+                .map(|carrier| carrier.output_range.len() - carrier.encoded_bytes)
                 .max()
                 .unwrap_or(0);
             if slack >= needed
@@ -672,8 +869,8 @@ fn move_trailing_gop_budget(
 }
 
 fn rewrite_carrier(
-    picture: &crate::PictureSyntax,
-    group: &[&crate::SliceSyntax],
+    picture: &PictureSyntax,
+    group: &[&SliceSyntax],
     encoded: &EncodedSliceGroup,
     full_picture_fallback: bool,
 ) -> RewriteCarrier {
@@ -682,7 +879,7 @@ fn rewrite_carrier(
         display_index: picture.display_index,
         first_mb_row: group.first().expect("non-empty group").mb_row,
         last_mb_row: group.last().expect("non-empty group").mb_row,
-        source_range: encoded.range.clone(),
+        output_range: encoded.range.clone(),
         encoded_bytes: encoded.encoded_bytes,
         full_picture_fallback,
         quantiser_scale_codes: encoded.quantiser_scale_codes.clone(),
@@ -691,7 +888,7 @@ fn rewrite_carrier(
 }
 
 struct EncodedSliceGroup {
-    range: std::ops::Range<usize>,
+    range: Range<usize>,
     slices: Vec<Vec<u8>>,
     encoded_bytes: usize,
     reconstruction: FrameBuffer,
@@ -700,18 +897,18 @@ struct EncodedSliceGroup {
 }
 
 fn encode_slice_group(
-    picture: &crate::PictureSyntax,
+    picture: &PictureSyntax,
     desired: &FrameBuffer,
     reconstruction: &FrameBuffer,
     references: ReferenceFrames<'_>,
-    group: &[&crate::SliceSyntax],
+    group: &[&SliceSyntax],
 ) -> Result<EncodedSliceGroup, RewriteError> {
     let start = group.first().expect("non-empty group").range.start;
     let end = group.last().expect("non-empty group").range.end;
     let allocation = end - start;
     let selected_motions =
         selected_group_motions(picture, desired, reconstruction, references, group)?;
-    let mut required = 0usize;
+    let mut min_required = usize::MAX;
     for qscale_floor in 1..=31 {
         let mut candidate_reconstruction = reconstruction.clone();
         let mut encoded_group = Vec::with_capacity(group.len());
@@ -732,7 +929,7 @@ fn encode_slice_group(
             encoded_group.push(encoded);
             quantiser_scale_codes.push(qscale);
         }
-        required = encoded_len;
+        min_required = min_required.min(encoded_len);
         if encoded_len <= allocation {
             return Ok(EncodedSliceGroup {
                 range: start..end,
@@ -748,23 +945,24 @@ fn encode_slice_group(
         picture: picture.index,
         row: group.first().expect("non-empty group").mb_row,
         allocation,
-        required,
+        required: min_required,
     })
 }
 
 fn encode_inter_slice_group_rate_distortion(
-    picture: &crate::PictureSyntax,
+    picture: &PictureSyntax,
     desired: &FrameBuffer,
     reconstruction: &FrameBuffer,
     references: ReferenceFrames<'_>,
-    group: &[&crate::SliceSyntax],
+    group: &[&SliceSyntax],
+    max_dp_states: usize,
 ) -> Result<EncodedSliceGroup, RewriteError> {
     // MPEG slice boundaries reset the macroblock/motion predictors used by
     // this writer, so each row's q-scale choice has an independent byte cost
     // and reconstruction error for fixed reference pictures. Enumerate those
-    // choices, then solve the exact bounded-knapsack problem. This preserves
-    // detail where it buys the most decoded error reduction instead of raising
-    // all 45 rows to the first common q-scale floor that happens to fit.
+    // choices, prune dominated variants, then solve the bounded knapsack
+    // (falling back to a deterministic greedy allocator if the state space
+    // exceeds `max_dp_states`).
     debug_assert!(matches!(
         picture.picture_coding_type,
         PictureCodingType::Predictive | PictureCodingType::Bidirectional
@@ -775,14 +973,17 @@ fn encode_inter_slice_group_rate_distortion(
     let selected_motions =
         selected_group_motions(picture, desired, reconstruction, references, group)?;
     let mut variant_rows = Vec::with_capacity(group.len());
+    // Reuse a single scratch buffer across all rows and quantiser candidates:
+    // each inter-slice encode overwrites only `slice.mb_row` and reads pixels
+    // exclusively from `references` and `desired`.
+    let mut scratch = reconstruction.clone();
     for (slice, selected) in group.iter().zip(&selected_motions) {
         let mut variants = Vec::with_capacity(usize::from(32 - slice.quantiser_scale_code));
         for qscale in slice.quantiser_scale_code..=31 {
-            let mut candidate = reconstruction.clone();
             let encoded = encode_slice_at_qscale(
                 picture,
                 desired,
-                &mut candidate,
+                &mut scratch,
                 references,
                 slice,
                 qscale,
@@ -791,7 +992,7 @@ fn encode_inter_slice_group_rate_distortion(
             variants.push(SliceRateVariant {
                 quantiser_scale_code: qscale,
                 encoded_bytes: encoded.len(),
-                distortion: row_squared_error(&candidate, desired, slice.mb_row),
+                distortion: row_squared_error(&scratch, desired, slice.mb_row),
             });
         }
         variant_rows.push(variants);
@@ -800,14 +1001,15 @@ fn encode_inter_slice_group_rate_distortion(
         .iter()
         .filter_map(|variants| variants.iter().map(|variant| variant.encoded_bytes).min())
         .sum();
-    let quantiser_scale_codes = choose_rate_distortion_qscales(&variant_rows, allocation).ok_or(
-        RewriteError::CarrierOverflow {
-            picture: picture.index,
-            row: group.first().expect("non-empty group").mb_row,
-            allocation,
-            required,
-        },
-    )?;
+    let quantiser_scale_codes =
+        choose_rate_distortion_qscales(&variant_rows, allocation, max_dp_states).ok_or(
+            RewriteError::CarrierOverflow {
+                picture: picture.index,
+                row: group.first().expect("non-empty group").mb_row,
+                allocation,
+                required,
+            },
+        )?;
     let mut candidate_reconstruction = reconstruction.clone();
     let mut encoded_group = Vec::with_capacity(group.len());
     let mut encoded_len = 0usize;
@@ -840,11 +1042,11 @@ fn encode_inter_slice_group_rate_distortion(
 }
 
 fn encode_slice_at_qscale(
-    picture: &crate::PictureSyntax,
+    picture: &PictureSyntax,
     desired: &FrameBuffer,
     reconstruction: &mut FrameBuffer,
     references: ReferenceFrames<'_>,
-    slice: &crate::SliceSyntax,
+    slice: &SliceSyntax,
     qscale: u8,
     selected_motions: Option<&[FrameMotion]>,
 ) -> Result<Vec<u8>, RewriteError> {
@@ -867,13 +1069,14 @@ fn encode_slice_at_qscale(
             qscale,
         )?),
         PictureCodingType::Predictive | PictureCodingType::Bidirectional => {
-            let motions = slice
-                .frame_motions
-                .as_ref()
-                .ok_or(RewriteError::UnsupportedMotion {
-                    picture: picture.index,
-                    row: slice.mb_row,
-                })?;
+            let motions =
+                slice
+                    .frame_motions
+                    .as_ref()
+                    .ok_or(WriterProfileError::UnsupportedMotion {
+                        picture: picture.index,
+                        row: slice.mb_row,
+                    })?;
             Ok(encode_inter_slice_with_selected_motions(
                 desired,
                 reconstruction,
@@ -884,16 +1087,16 @@ fn encode_slice_at_qscale(
                 selected_motions.unwrap_or(motions),
             )?)
         }
-        PictureCodingType::DcIntra => unreachable!("picture type was rejected above"),
+        PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
     }
 }
 
 fn selected_group_motions(
-    picture: &crate::PictureSyntax,
+    picture: &PictureSyntax,
     desired: &FrameBuffer,
     reconstruction: &FrameBuffer,
     references: ReferenceFrames<'_>,
-    group: &[&crate::SliceSyntax],
+    group: &[&SliceSyntax],
 ) -> Result<Vec<Option<Vec<FrameMotion>>>, RewriteError> {
     if picture.picture_coding_type == PictureCodingType::Intra {
         return Ok(vec![None; group.len()]);
@@ -901,13 +1104,14 @@ fn selected_group_motions(
     group
         .iter()
         .map(|slice| {
-            let motions = slice
-                .frame_motions
-                .as_ref()
-                .ok_or(RewriteError::UnsupportedMotion {
-                    picture: picture.index,
-                    row: slice.mb_row,
-                })?;
+            let motions =
+                slice
+                    .frame_motions
+                    .as_ref()
+                    .ok_or(WriterProfileError::UnsupportedMotion {
+                        picture: picture.index,
+                        row: slice.mb_row,
+                    })?;
             Ok(Some(select_inter_slice_motions(
                 desired,
                 reconstruction,
@@ -920,7 +1124,7 @@ fn selected_group_motions(
         .collect()
 }
 
-fn inter_params(picture: &crate::PictureSyntax) -> InterSliceParams<'_> {
+fn inter_params(picture: &PictureSyntax) -> InterSliceParams<'_> {
     InterSliceParams {
         picture_coding_type: picture.picture_coding_type,
         width: picture.width,
@@ -944,64 +1148,195 @@ struct SliceRateVariant {
     distortion: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RatePath {
-    distortion: u64,
-    previous_bytes: usize,
-    quantiser_scale_code: u8,
+fn prune_pareto_variants(variants: &[SliceRateVariant]) -> Vec<SliceRateVariant> {
+    let mut sorted = variants.to_vec();
+    sorted.sort_by_key(|v| (v.encoded_bytes, v.distortion, v.quantiser_scale_code));
+    let mut pareto: Vec<SliceRateVariant> = Vec::with_capacity(sorted.len());
+    for variant in sorted {
+        if pareto
+            .last()
+            .is_some_and(|prev| variant.distortion >= prev.distortion)
+        {
+            continue;
+        }
+        pareto.push(variant);
+    }
+    pareto
 }
 
 fn choose_rate_distortion_qscales(
     variant_rows: &[Vec<SliceRateVariant>],
     allocation: usize,
+    max_dp_states: usize,
 ) -> Option<Vec<u8>> {
-    let mut layers = Vec::with_capacity(variant_rows.len() + 1);
-    let mut initial = vec![None; allocation + 1];
-    initial[0] = Some(RatePath {
-        distortion: 0,
-        previous_bytes: 0,
-        quantiser_scale_code: 0,
-    });
-    layers.push(initial);
+    if variant_rows.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut pruned_rows = Vec::with_capacity(variant_rows.len());
+    let mut base_bytes = 0usize;
+    let mut max_useful_extra = 0usize;
     for variants in variant_rows {
-        let previous = layers.last().expect("initial rate layer exists");
-        let mut current: Vec<Option<RatePath>> = vec![None; allocation + 1];
-        for (previous_bytes, path) in previous.iter().enumerate() {
-            let Some(path) = path else { continue };
-            for variant in variants {
-                let Some(bytes) = previous_bytes.checked_add(variant.encoded_bytes) else {
-                    continue;
-                };
-                if bytes > allocation {
-                    continue;
+        let pareto = prune_pareto_variants(variants);
+        let min_bytes = pareto.first()?.encoded_bytes;
+        let max_bytes = pareto.last()?.encoded_bytes;
+        base_bytes = base_bytes.checked_add(min_bytes)?;
+        max_useful_extra = max_useful_extra.saturating_add(max_bytes - min_bytes);
+        let shifted: Vec<_> = pareto
+            .into_iter()
+            .map(|v| SliceRateVariant {
+                quantiser_scale_code: v.quantiser_scale_code,
+                encoded_bytes: v.encoded_bytes - min_bytes,
+                distortion: v.distortion,
+            })
+            .collect();
+        pruned_rows.push(shifted);
+    }
+    let remaining_budget = allocation.checked_sub(base_bytes)?;
+    if remaining_budget == 0 {
+        return Some(
+            pruned_rows
+                .iter()
+                .map(|row| row[0].quantiser_scale_code)
+                .collect(),
+        );
+    }
+    if max_useful_extra <= remaining_budget {
+        return Some(
+            pruned_rows
+                .iter()
+                .map(|row| row.last().expect("non-empty pareto").quantiser_scale_code)
+                .collect(),
+        );
+    }
+
+    let dp_capacity = remaining_budget.min(max_useful_extra);
+    let stride = dp_capacity.checked_add(1);
+    let total_states = stride.and_then(|s| pruned_rows.len().checked_mul(s));
+    if let (Some(stride), Some(total_states)) = (stride, total_states) {
+        if total_states <= max_dp_states {
+            if let Some(qscales) =
+                choose_rate_distortion_qscales_dp(&pruned_rows, stride, total_states)
+            {
+                return Some(qscales);
+            }
+        }
+    }
+    Some(choose_rate_distortion_qscales_greedy(
+        &pruned_rows,
+        remaining_budget,
+    ))
+}
+
+fn choose_rate_distortion_qscales_dp(
+    pruned_rows: &[Vec<SliceRateVariant>],
+    stride: usize,
+    total_states: usize,
+) -> Option<Vec<u8>> {
+    let mut prev_dist = Vec::new();
+    prev_dist.try_reserve_exact(stride).ok()?;
+    prev_dist.resize(stride, u64::MAX);
+    prev_dist[0] = 0;
+
+    let mut curr_dist = Vec::new();
+    curr_dist.try_reserve_exact(stride).ok()?;
+    curr_dist.resize(stride, u64::MAX);
+
+    // Compact 1-byte choice table (variant index `0..=31`, `u8::MAX` = unreachable).
+    let mut choices = Vec::new();
+    choices.try_reserve_exact(total_states).ok()?;
+    choices.resize(total_states, u8::MAX);
+
+    let mut reachable_max = 0usize;
+    let max_cap = stride - 1;
+    for (row_idx, variants) in pruned_rows.iter().enumerate() {
+        let row_offset = row_idx * stride;
+        curr_dist.fill(u64::MAX);
+        let mut next_reachable_max = 0usize;
+        for (prev_bytes, &prev_d) in prev_dist[..=reachable_max].iter().enumerate() {
+            if prev_d == u64::MAX {
+                continue;
+            }
+            for (var_idx, variant) in variants.iter().enumerate() {
+                let bytes = prev_bytes + variant.encoded_bytes;
+                if bytes > max_cap {
+                    break;
                 }
-                let distortion = path.distortion.saturating_add(variant.distortion);
-                let replace =
-                    current[bytes].is_none_or(|existing| distortion < existing.distortion);
-                if replace {
-                    current[bytes] = Some(RatePath {
-                        distortion,
-                        previous_bytes,
-                        quantiser_scale_code: variant.quantiser_scale_code,
-                    });
+                let dist = prev_d.saturating_add(variant.distortion);
+                if dist < curr_dist[bytes] {
+                    curr_dist[bytes] = dist;
+                    choices[row_offset + bytes] = var_idx as u8;
+                    if bytes > next_reachable_max {
+                        next_reachable_max = bytes;
+                    }
                 }
             }
         }
-        layers.push(current);
+        reachable_max = next_reachable_max;
+        std::mem::swap(&mut prev_dist, &mut curr_dist);
     }
-    let final_layer = layers.last()?;
-    let (mut bytes, _) = final_layer
+
+    let (mut bytes, _) = prev_dist[..=reachable_max]
         .iter()
         .enumerate()
-        .filter_map(|(bytes, path)| path.map(|path| (bytes, path.distortion)))
-        .min_by_key(|&(bytes, distortion)| (distortion, bytes))?;
-    let mut qscales = vec![0; variant_rows.len()];
-    for row in (1..layers.len()).rev() {
-        let path = layers[row][bytes]?;
-        qscales[row - 1] = path.quantiser_scale_code;
-        bytes = path.previous_bytes;
+        .filter(|&(_, &dist)| dist != u64::MAX)
+        .min_by_key(|&(bytes, &dist)| (dist, bytes))?;
+
+    let mut qscales = vec![0u8; pruned_rows.len()];
+    for row_idx in (0..pruned_rows.len()).rev() {
+        let var_idx = usize::from(choices[row_idx * stride + bytes]);
+        let variant = pruned_rows[row_idx].get(var_idx)?;
+        qscales[row_idx] = variant.quantiser_scale_code;
+        bytes -= variant.encoded_bytes;
     }
     Some(qscales)
+}
+
+/// Deterministic bounded-memory fallback when the exact knapsack state space
+/// exceeds `Limits::max_dp_states`. Starts from the minimum-byte variant for
+/// every row (guaranteed to fit) and greedily upgrades the row offering the
+/// highest marginal distortion reduction per extra byte.
+fn choose_rate_distortion_qscales_greedy(
+    pruned_rows: &[Vec<SliceRateVariant>],
+    mut remaining_budget: usize,
+) -> Vec<u8> {
+    let mut chosen = vec![0usize; pruned_rows.len()];
+    loop {
+        let mut best: Option<(usize, usize, u64, usize)> = None;
+        for (row_idx, variants) in pruned_rows.iter().enumerate() {
+            let cur_idx = chosen[row_idx];
+            let current = variants[cur_idx];
+            for (next_idx, next) in variants.iter().enumerate().skip(cur_idx + 1) {
+                let cost = next.encoded_bytes - current.encoded_bytes;
+                if cost > remaining_budget || cost == 0 {
+                    continue;
+                }
+                let gain = current.distortion.saturating_sub(next.distortion);
+                if gain == 0 {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((_, _, best_gain, best_cost)) => {
+                        u128::from(gain) * u128::from(best_cost as u64)
+                            > u128::from(best_gain) * u128::from(cost as u64)
+                    }
+                };
+                if better {
+                    best = Some((row_idx, next_idx, gain, cost));
+                }
+            }
+        }
+        let Some((row_idx, next_idx, _, cost)) = best else {
+            break;
+        };
+        chosen[row_idx] = next_idx;
+        remaining_budget -= cost;
+    }
+    pruned_rows
+        .iter()
+        .zip(chosen)
+        .map(|(variants, idx)| variants[idx].quantiser_scale_code)
+        .collect()
 }
 
 fn row_squared_error(actual: &FrameBuffer, desired: &FrameBuffer, mb_row: usize) -> u64 {
@@ -1058,7 +1393,7 @@ fn first_frame_difference(
     None
 }
 
-fn intra_params(picture: &crate::PictureSyntax) -> IntraPictureParams {
+fn intra_params(picture: &PictureSyntax) -> IntraPictureParams {
     IntraPictureParams::new(
         picture.width,
         picture.height,
@@ -1072,7 +1407,7 @@ fn intra_params(picture: &crate::PictureSyntax) -> IntraPictureParams {
     )
 }
 
-fn quantiser_matrices(picture: &crate::PictureSyntax) -> QuantiserMatrixState {
+fn quantiser_matrices(picture: &PictureSyntax) -> QuantiserMatrixState {
     QuantiserMatrixState {
         intra_luma: picture.intra_weight,
         non_intra_luma: picture.non_intra_weight,
@@ -1081,7 +1416,7 @@ fn quantiser_matrices(picture: &crate::PictureSyntax) -> QuantiserMatrixState {
     }
 }
 
-fn prediction_params(picture: &crate::PictureSyntax) -> PicturePredictionParams {
+fn prediction_params(picture: &PictureSyntax) -> PicturePredictionParams {
     PicturePredictionParams {
         geometry: intra_params(picture),
         picture_coding_type: picture.picture_coding_type,
@@ -1103,13 +1438,14 @@ fn row_differs(actual: &FrameBuffer, desired: &FrameBuffer, mb_row: usize) -> bo
     }
     let y_start = mb_row * 16;
     let y_end = (y_start + 16).min(actual.height);
-    if plane_rows_differ(&actual.y, &desired.y, y_start, y_end) {
+    if y_start < y_end && plane_rows_differ(&actual.y, &desired.y, y_start, y_end) {
         return true;
     }
     let c_start = mb_row * 8;
     let c_end = (c_start + 8).min(actual.cb.height());
-    plane_rows_differ(&actual.cb, &desired.cb, c_start, c_end)
-        || plane_rows_differ(&actual.cr, &desired.cr, c_start, c_end)
+    c_start < c_end
+        && (plane_rows_differ(&actual.cb, &desired.cb, c_start, c_end)
+            || plane_rows_differ(&actual.cr, &desired.cr, c_start, c_end))
 }
 
 fn plane_rows_differ(
@@ -1128,7 +1464,7 @@ fn plane_rows_differ(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode;
+    use crate::{decode, parse_syntax};
     use oxideav_mpeg12video::frame_assembly::IntraPictureParams;
     use oxideav_mpeg12video::inter_encoder::{encode_i_p_b, encode_i_then_p, encode_i_then_p_copy};
     use oxideav_mpeg12video::sequence_extension::ChromaFormat;
@@ -1194,14 +1530,55 @@ mod tests {
             ],
         ];
         assert_eq!(
-            choose_rate_distortion_qscales(&variants, 10),
+            choose_rate_distortion_qscales(&variants, 10, 1_000),
             Some(vec![8, 2])
         );
         assert_eq!(
-            choose_rate_distortion_qscales(&variants, 8),
+            choose_rate_distortion_qscales(&variants, 8, 1_000),
             Some(vec![8, 9])
         );
-        assert_eq!(choose_rate_distortion_qscales(&variants, 7), None);
+        assert_eq!(choose_rate_distortion_qscales(&variants, 7, 1_000), None);
+    }
+
+    #[test]
+    fn rate_distortion_solver_falls_back_deterministically_when_state_cap_exceeded() {
+        let variants = vec![
+            vec![
+                SliceRateVariant {
+                    quantiser_scale_code: 3,
+                    encoded_bytes: 100,
+                    distortion: 0,
+                },
+                SliceRateVariant {
+                    quantiser_scale_code: 8,
+                    encoded_bytes: 10,
+                    distortion: 90,
+                },
+            ],
+            vec![
+                SliceRateVariant {
+                    quantiser_scale_code: 2,
+                    encoded_bytes: 100,
+                    distortion: 0,
+                },
+                SliceRateVariant {
+                    quantiser_scale_code: 9,
+                    encoded_bytes: 10,
+                    distortion: 200,
+                },
+            ],
+        ];
+        // State cap of 1 forces the bounded greedy fallback, which still fits
+        // within 110 bytes and prioritizes row 1 (higher distortion reduction).
+        assert_eq!(
+            choose_rate_distortion_qscales(&variants, 110, 1),
+            Some(vec![8, 2])
+        );
+        // Huge allocation with tiny variant spread never allocates O(allocation).
+        assert_eq!(
+            choose_rate_distortion_qscales(&variants, usize::MAX / 2, 16),
+            Some(vec![3, 2])
+        );
     }
 
     #[test]
@@ -1278,8 +1655,101 @@ mod tests {
         assert_eq!(rewritten.bytes.len(), stream.len() + extra_bytes);
         assert!(rewritten.report.omitted_pictures.is_empty());
         assert_eq!(rewritten.report.gop_expansions.len(), 1);
+        assert_eq!(
+            rewritten.report.gop_expansions[0].source_insert_at,
+            syntax.pictures[1].range.end
+        );
+        assert_eq!(
+            rewritten.report.gop_expansions[0].output_insert_at,
+            syntax.pictures[1].range.end
+        );
         assert_eq!(parse_syntax(&rewritten.bytes).unwrap().pictures.len(), 2);
         assert_eq!(decode(&rewritten.bytes).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn gop_budget_rejects_usize_max_zero_and_duplicate_entries() {
+        let stream = encode_i_then_p_copy(&frame(0), params(), 8).unwrap();
+        let syntax = parse_syntax(&stream).unwrap();
+        let desired: Vec<_> = decode(&stream)
+            .unwrap()
+            .into_iter()
+            .map(|decoded| decoded.frame)
+            .collect();
+
+        assert!(matches!(
+            rewrite_display_frames_with_gop_budgets(
+                &stream,
+                &syntax,
+                &desired,
+                &[],
+                &[GopBudget {
+                    gop_index: 0,
+                    extra_bytes: usize::MAX,
+                }],
+            ),
+            Err(RewriteError::GopBudgetOverflow)
+        ));
+        assert!(matches!(
+            rewrite_display_frames_with_gop_budgets(
+                &stream,
+                &syntax,
+                &desired,
+                &[],
+                &[GopBudget {
+                    gop_index: 0,
+                    extra_bytes: 0,
+                }],
+            ),
+            Err(RewriteError::InvalidGopBudget {
+                gop_index: 0,
+                extra_bytes: 0
+            })
+        ));
+        assert!(matches!(
+            rewrite_display_frames_with_gop_budgets(
+                &stream,
+                &syntax,
+                &desired,
+                &[],
+                &[
+                    GopBudget {
+                        gop_index: 0,
+                        extra_bytes: 8,
+                    },
+                    GopBudget {
+                        gop_index: 0,
+                        extra_bytes: 16,
+                    },
+                ],
+            ),
+            Err(RewriteError::InvalidGopBudget {
+                gop_index: 0,
+                extra_bytes: 16
+            })
+        ));
+    }
+
+    #[test]
+    fn stale_or_short_source_buffer_returns_invalid_syntax_error() {
+        let stream = encode_i_then_p_copy(&frame(0), params(), 8).unwrap();
+        let syntax = parse_syntax(&stream).unwrap();
+        let desired: Vec<_> = decode(&stream)
+            .unwrap()
+            .into_iter()
+            .map(|decoded| decoded.frame)
+            .collect();
+
+        assert!(matches!(
+            rewrite_display_frames_with_syntax(&stream[..stream.len() / 2], &syntax, &desired),
+            Err(RewriteError::InvalidSyntax { .. })
+        ));
+        let mut modified = stream.clone();
+        modified[0] ^= 0xff;
+        assert!(matches!(
+            rewrite_display_frames_with_syntax(&modified, &syntax, &desired),
+            Err(RewriteError::InvalidSyntax { .. })
+        ));
     }
 
     #[test]
@@ -1310,14 +1780,14 @@ mod tests {
                 display_index: 1,
                 first_mb_row: 0,
                 last_mb_row: 0,
-                source_range: donor.range.end - 10..donor.range.end,
+                output_range: donor.range.end - 10..donor.range.end,
                 encoded_bytes: 7,
                 full_picture_fallback: false,
                 quantiser_scale_codes: vec![31],
                 rate_distortion_optimized: false,
             }],
         };
-        let allocations = std::collections::BTreeMap::from([(1, 10)]);
+        let allocations = BTreeMap::from([(1, 10)]);
         let transfer =
             plan_gop_budget_transfer(&stream, &expanded_syntax, &report, &allocations).unwrap();
         assert_eq!(transfer.bytes, 3);

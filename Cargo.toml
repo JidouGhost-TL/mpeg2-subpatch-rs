@@ -9,6 +9,15 @@ repository = "https://github.com/JidouGhost-TL/mpeg2-subpatch-rs"
 description = "Slice-level MPEG-2 residual rewriting and drift compensation for minimal-diff subtitle and overlay patching"
 keywords = ["mpeg2", "video", "subtitles", "patching", "codec"]
 categories = ["multimedia::video", "multimedia::encoding"]
+include = [
+    "src/**",
+    "tests/**",
+    "examples/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
 
 [dependencies]
 oxideav-core = "0.1"

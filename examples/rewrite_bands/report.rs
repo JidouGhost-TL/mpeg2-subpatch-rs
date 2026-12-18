@@ -54,8 +54,8 @@ struct CarrierReport {
     display_index: usize,
     first_slice: usize,
     last_slice: usize,
-    source_start: usize,
-    source_end: usize,
+    output_start: usize,
+    output_end: usize,
     allocation_bytes: usize,
     encoded_bytes: usize,
     full_picture_fallback: bool,
@@ -75,7 +75,8 @@ struct OmittedPictureReport {
 struct GopExpansionReport {
     gop_index: usize,
     picture_index: usize,
-    insert_at: usize,
+    source_insert_at: usize,
+    output_insert_at: usize,
     extra_bytes: usize,
 }
 
@@ -111,9 +112,9 @@ pub(super) fn build_report(
             display_index: carrier.display_index,
             first_slice: carrier.first_mb_row + 1,
             last_slice: carrier.last_mb_row + 1,
-            source_start: carrier.source_range.start,
-            source_end: carrier.source_range.end,
-            allocation_bytes: carrier.source_range.len(),
+            output_start: carrier.output_range.start,
+            output_end: carrier.output_range.end,
+            allocation_bytes: carrier.output_range.len(),
             encoded_bytes: carrier.encoded_bytes,
             full_picture_fallback: carrier.full_picture_fallback,
             quantiser_scale_codes: carrier.quantiser_scale_codes.clone(),
@@ -138,7 +139,8 @@ pub(super) fn build_report(
         .map(|expansion| GopExpansionReport {
             gop_index: expansion.gop_index,
             picture_index: expansion.picture_index,
-            insert_at: expansion.insert_at,
+            source_insert_at: expansion.source_insert_at,
+            output_insert_at: expansion.output_insert_at,
             extra_bytes: expansion.extra_bytes,
         })
         .collect();

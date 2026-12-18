@@ -5,6 +5,10 @@ pub const GOP_BUDGET_SCHEMA: &str = "mpeg2-subpatch-gop-budget-v1";
 pub const MAX_SLICE_VERTICAL_POSITION: u8 = 0xaf;
 
 /// Coded-picture slice ranges emitted for downstream container patchers.
+///
+/// Multiple disjoint slice ranges for the same `picture_index` are permitted
+/// (for example when a picture has separate edited and prediction-closure bands),
+/// but each range must satisfy `1 <= first_slice <= last_slice <= MAX_SLICE_VERTICAL_POSITION`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SliceSelectionManifest {
@@ -29,34 +33,10 @@ pub struct GopBudgetManifest {
     pub gops: Vec<crate::GopBudget>,
 }
 
-impl GopBudgetManifest {
-    pub fn new(gops: Vec<crate::GopBudget>) -> Self {
-        Self {
-            schema: GOP_BUDGET_SCHEMA.to_owned(),
-            gops,
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), SliceSelectionError> {
-        if self.schema != GOP_BUDGET_SCHEMA {
-            return Err(SliceSelectionError::Schema(self.schema.clone()));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for budget in &self.gops {
-            if budget.extra_bytes == 0 || !seen.insert(budget.gop_index) {
-                return Err(SliceSelectionError::GopBudget {
-                    gop_index: budget.gop_index,
-                    extra_bytes: budget.extra_bytes,
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum SliceSelectionError {
-    #[error("unsupported MPEG-2 slice manifest schema {0:?}")]
+#[non_exhaustive]
+pub enum ManifestError {
+    #[error("unsupported MPEG-2 manifest schema {0:?}")]
     Schema(String),
     #[error("MPEG-2 slice manifest selects no pictures")]
     Empty,
@@ -71,10 +51,48 @@ pub enum SliceSelectionError {
         gop_index: usize,
         extra_bytes: usize,
     },
+    #[error("sum of MPEG-2 GOP budgets overflows addressable size")]
+    GopBudgetOverflow,
+}
+
+/// Compatibility alias for [`ManifestError`].
+pub type SliceSelectionError = ManifestError;
+
+impl GopBudgetManifest {
+    /// Construct and validate a [`GopBudgetManifest`].
+    pub fn new(gops: Vec<crate::GopBudget>) -> Result<Self, ManifestError> {
+        let manifest = Self {
+            schema: GOP_BUDGET_SCHEMA.to_owned(),
+            gops,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.schema != GOP_BUDGET_SCHEMA {
+            return Err(ManifestError::Schema(self.schema.clone()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut total = 0usize;
+        for budget in &self.gops {
+            if budget.extra_bytes == 0 || !seen.insert(budget.gop_index) {
+                return Err(ManifestError::GopBudget {
+                    gop_index: budget.gop_index,
+                    extra_bytes: budget.extra_bytes,
+                });
+            }
+            total = total
+                .checked_add(budget.extra_bytes)
+                .ok_or(ManifestError::GopBudgetOverflow)?;
+        }
+        let _ = total;
+        Ok(())
+    }
 }
 
 impl SliceSelectionManifest {
-    pub fn new(pictures: Vec<SlicePictureSelection>) -> Result<Self, SliceSelectionError> {
+    pub fn new(pictures: Vec<SlicePictureSelection>) -> Result<Self, ManifestError> {
         let manifest = Self {
             schema: SLICE_SELECTION_SCHEMA.to_owned(),
             pictures,
@@ -83,19 +101,19 @@ impl SliceSelectionManifest {
         Ok(manifest)
     }
 
-    pub fn validate(&self) -> Result<(), SliceSelectionError> {
+    pub fn validate(&self) -> Result<(), ManifestError> {
         if self.schema != SLICE_SELECTION_SCHEMA {
-            return Err(SliceSelectionError::Schema(self.schema.clone()));
+            return Err(ManifestError::Schema(self.schema.clone()));
         }
         if self.pictures.is_empty() {
-            return Err(SliceSelectionError::Empty);
+            return Err(ManifestError::Empty);
         }
         for picture in &self.pictures {
             if picture.first_slice == 0
                 || picture.first_slice > picture.last_slice
                 || picture.last_slice > MAX_SLICE_VERTICAL_POSITION
             {
-                return Err(SliceSelectionError::Range {
+                return Err(ManifestError::Range {
                     picture_index: picture.picture_index,
                     first_slice: picture.first_slice,
                     last_slice: picture.last_slice,
@@ -137,15 +155,16 @@ mod tests {
             last_slice: 0xb0,
         }])
         .unwrap_err();
-        assert!(matches!(error, SliceSelectionError::Range { .. }));
+        assert!(matches!(error, ManifestError::Range { .. }));
     }
 
     #[test]
-    fn gop_budget_manifest_rejects_zero_and_duplicate_budgets() {
+    fn gop_budget_manifest_rejects_zero_duplicate_and_overflow_budgets() {
         let valid = GopBudgetManifest::new(vec![crate::GopBudget {
             gop_index: 17,
             extra_bytes: 1_900,
-        }]);
+        }])
+        .unwrap();
         valid.validate().unwrap();
         assert_eq!(
             serde_json::from_slice::<GopBudgetManifest>(&serde_json::to_vec(&valid).unwrap())
@@ -170,9 +189,23 @@ mod tests {
             ],
         ] {
             assert!(matches!(
-                GopBudgetManifest::new(gops).validate(),
-                Err(SliceSelectionError::GopBudget { .. })
+                GopBudgetManifest::new(gops),
+                Err(ManifestError::GopBudget { .. })
             ));
         }
+
+        assert!(matches!(
+            GopBudgetManifest::new(vec![
+                crate::GopBudget {
+                    gop_index: 0,
+                    extra_bytes: usize::MAX,
+                },
+                crate::GopBudget {
+                    gop_index: 1,
+                    extra_bytes: 1,
+                },
+            ]),
+            Err(ManifestError::GopBudgetOverflow)
+        ));
     }
 }

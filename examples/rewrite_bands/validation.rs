@@ -68,30 +68,33 @@ pub(super) fn validate_display_map(
     syntax: &mpeg2_subpatch::StreamSyntax,
     decoded: &[mpeg2_subpatch::DecodedFrame],
 ) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
-    if syntax.pictures.len() != decoded.len() {
+    if syntax.pictures().len() != decoded.len() {
         return Err(format!(
             "syntax has {} coded pictures but decoder returned {} display frames",
-            syntax.pictures.len(),
+            syntax.pictures().len(),
             decoded.len()
         )
         .into());
     }
     let coded_by_display = validate_display_indices(
-        syntax.pictures.iter().map(|picture| picture.display_index),
+        syntax
+            .pictures()
+            .iter()
+            .map(|picture| picture.display_index()),
         decoded.len(),
     )?;
     for (display_index, decoded) in decoded.iter().enumerate() {
-        let picture = &syntax.pictures[coded_by_display[display_index]];
-        if decoded.temporal_reference != picture.temporal_reference
-            || decoded.picture_coding_type != picture.picture_coding_type
+        let picture = &syntax.pictures()[coded_by_display[display_index]];
+        if decoded.temporal_reference != picture.temporal_reference()
+            || decoded.picture_coding_type != picture.picture_coding_type()
         {
             return Err(format!(
                 "display frame {display_index} disagrees with coded picture {}: decoder temporal/type {}/{:?}, syntax {}/{:?}",
-                picture.index,
+                picture.index(),
                 decoded.temporal_reference,
                 decoded.picture_coding_type,
-                picture.temporal_reference,
-                picture.picture_coding_type,
+                picture.temporal_reference(),
+                picture.picture_coding_type(),
             )
             .into());
         }

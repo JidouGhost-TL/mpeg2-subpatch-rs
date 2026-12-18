@@ -155,14 +155,15 @@ fn bidirectional_skip_is_equivalent_across_oxideav_and_ffmpeg() {
     let backward = &retail_frames[2].frame;
 
     let fwd = MotionVectorPel::new(2, 0);
-    let bwd = MotionVectorPel::new(-2, 0);
+    let bwd_bi = MotionVectorPel::new(4, 0);
+    let bwd_only = MotionVectorPel::new(-2, 0);
     let motions = vec![
-        FrameMotion::bidirectional(fwd, bwd),
-        FrameMotion::bidirectional(fwd, bwd),
-        FrameMotion::bidirectional(fwd, bwd),
-        FrameMotion::backward(bwd),
-        FrameMotion::backward(bwd),
-        FrameMotion::backward(bwd),
+        FrameMotion::bidirectional(fwd, bwd_bi),
+        FrameMotion::bidirectional(fwd, bwd_bi),
+        FrameMotion::bidirectional(fwd, bwd_bi),
+        FrameMotion::backward(bwd_only),
+        FrameMotion::backward(bwd_only),
+        FrameMotion::backward(bwd_only),
     ];
     let references = ReferenceFrames::bidirectional(forward, backward);
     let target = prediction_target(width, height, references, &motions);

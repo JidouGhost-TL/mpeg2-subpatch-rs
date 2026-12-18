@@ -12,26 +12,36 @@ use oxideav_mpeg12video::mpeg2_dequantize::{
 use oxideav_mpeg12video::mpeg2_inverse_scan::inverse_scan_table;
 use oxideav_mpeg12video::mpeg2_macroblock_blocks::{block_component, block_count};
 use oxideav_mpeg12video::sequence_extension::ChromaFormat;
-use oxideav_mpeg12video::stream_writer::write_slice_header;
+use oxideav_mpeg12video::stream_writer::write_slice_header_in;
 
+use crate::limits::quantiser_matrix_is_valid;
 use crate::{FrameBuffer, PictureCodingType};
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum EncodeError {
     #[error("invalid MPEG-2 encoder parameters: {0}")]
     Bitstream(#[from] oxideav_mpeg12video::Error),
-    #[error("intra-slice encoder supports frame_pred_frame_dct=1 only")]
+    #[error("slice encoder supports frame_pred_frame_dct=1 only")]
     FieldDct,
     #[error("frame dimensions/chroma do not match the slice parameters")]
     Geometry,
     #[error("macroblock row {row} is outside the {rows}-row picture")]
     Row { row: usize, rows: usize },
-    #[error("inter-slice encoder requires a P or B picture")]
+    #[error("unsupported picture coding type for this slice encoder")]
     PictureType,
     #[error("motion mode is not legal for this picture type")]
     MotionMode,
     #[error("received {actual} macroblock motions, expected {expected}")]
     MotionCount { actual: usize, expected: usize },
+    #[error("motion vector at macroblock ({mb_col}, {mb_row}) references samples outside the coded picture")]
+    MotionOutOfBounds { mb_col: usize, mb_row: usize },
+    #[error(
+        "motion vector component {value} is outside the representable range for f_code={f_code}"
+    )]
+    MotionOutOfRange { value: i64, f_code: u8 },
+    #[error("quantiser weight matrix contains a zero entry")]
+    ZeroQuantiserWeight,
     #[error("MPEG-2 prediction failed: {0}")]
     Prediction(oxideav_mpeg12video::inter_reconstruction::InterError),
 }
@@ -89,11 +99,16 @@ pub fn encode_intra_slice(
     if !params.frame_pred_frame_dct {
         return Err(EncodeError::FieldDct);
     }
-    if frame.width != params.width
+    if params.width == 0
+        || params.height == 0
+        || frame.width != params.width
         || frame.height != params.height
         || frame.chroma_format != params.chroma_format
     {
         return Err(EncodeError::Geometry);
+    }
+    if !quantiser_matrix_is_valid(params.intra_weight) {
+        return Err(EncodeError::ZeroQuantiserWeight);
     }
     let mb_width = params.width.div_ceil(16);
     let mb_rows = params.height.div_ceil(16);
@@ -108,7 +123,9 @@ pub fn encode_intra_slice(
     let block_count = block_count(params.chroma_format);
     let mut predictors = DcPredictors::reset(params.intra_dc_precision);
     let mut writer = BitWriter::new();
-    write_slice_header(&mut writer, mb_row as u32, quantiser_scale_code);
+    let vertical_size = u32::try_from(params.height).map_err(|_| EncodeError::Geometry)?;
+    let mb_row_u32 = u32::try_from(mb_row).map_err(|_| EncodeError::Geometry)?;
+    write_slice_header_in(&mut writer, mb_row_u32, quantiser_scale_code, vertical_size);
 
     for mb_col in 0..mb_width {
         writer.write_bit(true);
@@ -324,5 +341,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p, b);
+    }
+
+    #[test]
+    fn zero_quantiser_weight_returns_structured_error() {
+        let frame = FrameBuffer::new(16, 16, ChromaFormat::Yuv420);
+        let mut bad_matrix = DEFAULT_INTRA_WEIGHT;
+        bad_matrix[0][1] = 0;
+        let mut params =
+            IntraSliceParams::defaults(PictureCodingType::Intra, 16, 16, ChromaFormat::Yuv420);
+        params.intra_weight = &bad_matrix;
+        assert!(matches!(
+            encode_intra_slice(&frame, params, 0, 8),
+            Err(EncodeError::ZeroQuantiserWeight)
+        ));
     }
 }
