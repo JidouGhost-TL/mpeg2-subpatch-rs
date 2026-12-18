@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -15,11 +15,11 @@ mod report;
 mod validation;
 
 use args::{parse_args, USAGE};
-use delta::apply_raw_frame_delta_in_band;
+use delta::{apply_raw_frame_delta_in_band, scan_raw_frame_delta_in_band};
 use report::{
     build_patch_manifest, build_report, digest_hex, json_bytes, sha256_bytes, SeedSummary,
 };
-use validation::{checked_area, validate_constant_geometry, validate_display_map};
+use validation::{checked_area, validate_constant_syntax_geometry, validate_syntax_display_map};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(config) = parse_args(std::env::args_os().skip(1).collect())? else {
@@ -38,17 +38,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut subtitled = File::open(&config.subtitled_path)?;
     eprintln!("parsing source syntax");
     let syntax = mpeg2_subpatch::parse_syntax(&source)?;
-    eprintln!("decoding source display frames");
-    let decoded = mpeg2_subpatch::decode(&source)?;
-    let coded_by_display = validate_display_map(&syntax, &decoded)?;
-    validate_constant_geometry(&decoded)?;
-    let geometry = &decoded.first().ok_or("source decoded no frames")?.frame;
-    if geometry.chroma_format != mpeg2_subpatch::ChromaFormat::Yuv420 {
+    let frame_count = syntax.pictures().len();
+    let coded_by_display = validate_syntax_display_map(&syntax)?;
+    let (width, height, chroma_format) = validate_constant_syntax_geometry(&syntax)?;
+    if chroma_format != mpeg2_subpatch::ChromaFormat::Yuv420 {
         return Err("raw delta input currently requires 4:2:0 video".into());
     }
-    let width = geometry.width;
-    let height = geometry.height;
-    let (chroma_width, chroma_height) = geometry.visible_chroma_dims();
+    let chroma_width = width.div_ceil(2);
+    let chroma_height = height.div_ceil(2);
     let y_bytes = checked_area(width, height, "visible luma")?;
     let chroma_bytes = checked_area(chroma_width, chroma_height, "visible chroma")?;
     let frame_bytes = y_bytes
@@ -58,15 +55,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("raw chroma frame size overflows usize")?,
         )
         .ok_or("raw frame size overflows usize")?;
-    let expected_raw_bytes = u64::try_from(frame_bytes)?
-        .checked_mul(u64::try_from(decoded.len())?)
+    let frame_bytes_u64 = u64::try_from(frame_bytes)?;
+    let expected_raw_bytes = frame_bytes_u64
+        .checked_mul(u64::try_from(frame_count)?)
         .ok_or("raw stream size overflows u64")?;
     if control.metadata()?.len() != expected_raw_bytes
         || subtitled.metadata()?.len() != expected_raw_bytes
     {
         return Err(format!(
-            "raw control/subtitle inputs must each be {expected_raw_bytes} bytes ({width}x{height} yuv420p, {} frames)",
-            decoded.len()
+            "raw control/subtitle inputs must each be {expected_raw_bytes} bytes ({width}x{height} yuv420p, {frame_count} frames)"
         )
         .into());
     }
@@ -86,21 +83,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    let mut desired: Vec<_> = decoded.into_iter().map(|decoded| decoded.frame).collect();
+    eprintln!("scanning raw YUV deltas in O(1) frame memory");
     let mut forced_rows = Vec::new();
+    let mut active_display_frames = HashSet::new();
     let mut seed_display_frames = 0usize;
     let mut seed_changed_samples = 0usize;
     let mut control_frame = vec![0u8; frame_bytes];
     let mut subtitled_frame = vec![0u8; frame_bytes];
     let mut control_hash = Sha256::new();
     let mut subtitled_hash = Sha256::new();
-    for (display_index, target) in desired.iter_mut().enumerate() {
+    for (display_index, &coded_index) in coded_by_display.iter().enumerate() {
         control.read_exact(&mut control_frame)?;
         subtitled.read_exact(&mut subtitled_frame)?;
         control_hash.update(&control_frame);
         subtitled_hash.update(&subtitled_frame);
-        let changed_samples = apply_raw_frame_delta_in_band(
-            target,
+        let changed_samples = scan_raw_frame_delta_in_band(
+            width,
+            height,
+            chroma_width,
+            chroma_height,
             &control_frame,
             &subtitled_frame,
             display_index,
@@ -108,6 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.last_slice,
         )?;
         if changed_samples != 0 {
+            active_display_frames.insert(display_index);
             forced_rows.extend((config.first_slice..=config.last_slice).map(|slice| {
                 mpeg2_subpatch::ForcedSliceRow {
                     display_index,
@@ -115,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }));
             if seed_display_frames == 0 {
-                let picture = &syntax.pictures()[coded_by_display[display_index]];
+                let picture = &syntax.pictures()[coded_index];
                 eprintln!(
                     "first active display={} coded_picture={} type={:?} rows={}..={}",
                     display_index,
@@ -136,8 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "detected {seed_changed_samples} changed samples in {seed_display_frames} display frames"
     );
 
-    eprintln!("rewriting and replay-verifying pictures");
-    let rewritten = if let Some(path) = &config.gop_budgets_path {
+    let gop_budgets = if let Some(path) = &config.gop_budgets_path {
         let manifest: mpeg2_subpatch::GopBudgetManifest =
             serde_json::from_slice(&std::fs::read(path)?)?;
         manifest.validate()?;
@@ -145,21 +146,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "retrying fixed-picture overflows against {} GOP budgets",
             manifest.gops.len()
         );
-        mpeg2_subpatch::rewrite_display_frames_with_gop_budgets(
-            &source,
-            &syntax,
-            &desired,
-            &forced_rows,
-            &manifest.gops,
-        )?
+        manifest.gops
     } else {
-        mpeg2_subpatch::rewrite_display_frames_with_forced_rows(
-            &source,
-            &syntax,
-            &desired,
-            &forced_rows,
-        )?
+        Vec::new()
     };
+
+    eprintln!("rewriting and replay-verifying pictures in O(1) frame memory");
+    let mut overlay_error: Option<Box<dyn std::error::Error>> = None;
+    let rewritten = mpeg2_subpatch::rewrite_with_overlay_and_gop_budgets(
+        &source,
+        &syntax,
+        &forced_rows,
+        &gop_budgets,
+        mpeg2_subpatch::Limits::default(),
+        |display_index, frame| {
+            if overlay_error.is_some() || !active_display_frames.contains(&display_index) {
+                return;
+            }
+            let offset = display_index as u64 * frame_bytes_u64;
+            let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                control.seek(SeekFrom::Start(offset))?;
+                control.read_exact(&mut control_frame)?;
+                subtitled.seek(SeekFrom::Start(offset))?;
+                subtitled.read_exact(&mut subtitled_frame)?;
+                apply_raw_frame_delta_in_band(
+                    frame,
+                    &control_frame,
+                    &subtitled_frame,
+                    display_index,
+                    config.first_slice,
+                    config.last_slice,
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = result {
+                overlay_error = Some(err);
+            }
+        },
+    )?;
+    if let Some(err) = overlay_error {
+        return Err(err);
+    }
     let patch_manifest = build_patch_manifest(&rewritten.report)?;
     let report = build_report(
         &config,
@@ -173,7 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         width,
         height,
         frame_bytes,
-        desired.len(),
+        frame_count,
         expected_raw_bytes,
         u64::try_from(source.len())?,
         sha256_bytes(&source),

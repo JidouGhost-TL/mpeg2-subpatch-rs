@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -190,6 +191,84 @@ pub struct ForcedSliceRow {
     pub mb_row: usize,
 }
 
+/// Rewrite an MPEG-2 elementary stream in `O(1)` frame memory by invoking
+/// `overlay` on each clean decoded source frame in coded order, using
+/// [`Limits::default`].
+///
+/// For each coded picture, the crate decodes the unpatched source frame (using
+/// a small `O(1)` pair of unpatched reference anchors), passes
+/// `(picture.display_index(), &mut frame)` to `overlay`, and rewrites only the
+/// macroblock rows whose drift-compensated reconstruction differs from the
+/// resulting desired frame. Untouched GOPs decode each picture only once and
+/// never materialise the full decoded frame sequence in memory.
+///
+/// The callback `overlay` must preserve the frame's coded plane geometry (plane
+/// dimensions and `chroma_format`); replacing a plane with mismatched
+/// dimensions returns [`RewriteError::FrameGeometry`].
+pub fn rewrite_with_overlay<F>(source: &[u8], overlay: F) -> Result<RewrittenStream, RewriteError>
+where
+    F: FnMut(usize, &mut FrameBuffer),
+{
+    let syntax = parse_syntax_with_limits(source, Limits::default())?;
+    rewrite_with_overlay_and_limits(source, &syntax, &[], Limits::default(), overlay)
+}
+
+/// Rewrite an MPEG-2 elementary stream in `O(1)` frame memory with a
+/// pre-parsed [`StreamSyntax`], optional forced carrier rows, and explicit
+/// resource [`Limits`].
+///
+/// For each coded picture, `overlay` is called with
+/// `(picture.display_index(), &mut frame)` where `frame` is the clean
+/// unpatched source reconstruction for that picture.
+pub fn rewrite_with_overlay_and_limits<F>(
+    source: &[u8],
+    syntax: &StreamSyntax,
+    forced_rows: &[ForcedSliceRow],
+    limits: Limits,
+    mut overlay: F,
+) -> Result<RewrittenStream, RewriteError>
+where
+    F: FnMut(usize, &mut FrameBuffer),
+{
+    rewrite_pass(
+        source,
+        syntax,
+        forced_rows,
+        limits,
+        RewriteMode::Overlay(&mut overlay),
+    )
+}
+
+/// Rewrite an MPEG-2 elementary stream in `O(1)` frame memory, retrying
+/// fixed-picture overflows against the unused byte budget of their GOP with
+/// explicit [`Limits`].
+///
+/// When a GOP-budget expansion or slack transfer retries the rewrite, `overlay`
+/// is invoked again on each subsequent pass. Callers must therefore ensure
+/// `overlay` is deterministic and idempotent for a given `display_index` (for
+/// example, seeking or indexing into an external overlay source by
+/// `display_index` rather than consuming a one-shot iterator).
+pub fn rewrite_with_overlay_and_gop_budgets<F>(
+    source: &[u8],
+    syntax: &StreamSyntax,
+    forced_rows: &[ForcedSliceRow],
+    budgets: &[GopBudget],
+    limits: Limits,
+    mut overlay: F,
+) -> Result<RewrittenStream, RewriteError>
+where
+    F: FnMut(usize, &mut FrameBuffer),
+{
+    rewrite_with_gop_budgets_inner(
+        source,
+        syntax,
+        forced_rows,
+        budgets,
+        limits,
+        RewriteMode::Overlay(&mut overlay),
+    )
+}
+
 /// Rewrite all macroblock rows whose reconstruction differs from the desired
 /// display-order frames, carrying patched reference pictures through coded
 /// order until the stream naturally closes the prediction drift.
@@ -202,6 +281,10 @@ pub struct ForcedSliceRow {
 /// against the already-patched references. Rewritten macroblocks compare the
 /// source motion with legal zero/one-direction alternatives, which prevents a
 /// future subtitled B-picture anchor leaking into a clean transition frame.
+///
+/// For long streams where materialising all decoded frames in memory is
+/// undesirable, prefer [`rewrite_with_overlay`] or
+/// [`rewrite_with_overlay_and_gop_budgets`].
 pub fn rewrite_display_frames(
     source: &[u8],
     desired_display_frames: &[FrameBuffer],
@@ -249,17 +332,233 @@ pub fn rewrite_display_frames_with_forced_rows_and_limits(
     forced_rows: &[ForcedSliceRow],
     limits: Limits,
 ) -> Result<RewrittenStream, RewriteError> {
-    validate_rewrite_limits(source.len(), syntax, limits)?;
-    validate_source_and_syntax(source, syntax)?;
-    if desired_display_frames.len() != syntax.pictures.len() {
-        return Err(RewriteError::FrameCount {
-            actual: desired_display_frames.len(),
-            expected: syntax.pictures.len(),
+    rewrite_pass(
+        source,
+        syntax,
+        forced_rows,
+        limits,
+        RewriteMode::DisplayFrames(desired_display_frames),
+    )
+}
+
+enum RewriteMode<'a> {
+    DisplayFrames(&'a [FrameBuffer]),
+    Overlay(&'a mut dyn FnMut(usize, &mut FrameBuffer)),
+}
+
+impl RewriteMode<'_> {
+    fn reborrow(&mut self) -> RewriteMode<'_> {
+        match self {
+            RewriteMode::DisplayFrames(frames) => RewriteMode::DisplayFrames(frames),
+            RewriteMode::Overlay(overlay) => RewriteMode::Overlay(*overlay),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AnchorState {
+    source_forward: Option<FrameBuffer>,
+    source_backward: Option<FrameBuffer>,
+    patched_forward: Option<FrameBuffer>,
+    patched_backward: Option<FrameBuffer>,
+}
+
+impl AnchorState {
+    fn reset(&mut self) {
+        self.source_forward = None;
+        self.source_backward = None;
+        self.patched_forward = None;
+        self.patched_backward = None;
+    }
+
+    fn source_references(
+        &self,
+        picture: &PictureSyntax,
+    ) -> Result<ReferenceFrames<'_>, RewriteError> {
+        match picture.picture_coding_type {
+            PictureCodingType::Intra => Ok(ReferenceFrames {
+                forward: None,
+                backward: None,
+            }),
+            PictureCodingType::Predictive => Ok(ReferenceFrames::forward_only(
+                self.source_backward
+                    .as_ref()
+                    .ok_or(RewriteError::MissingForwardReference {
+                        picture: picture.index,
+                    })?,
+            )),
+            PictureCodingType::Bidirectional => Ok(ReferenceFrames::bidirectional(
+                self.source_forward.as_ref().ok_or(
+                    RewriteError::MissingBidirectionalReferences {
+                        picture: picture.index,
+                    },
+                )?,
+                self.source_backward.as_ref().ok_or(
+                    RewriteError::MissingBidirectionalReferences {
+                        picture: picture.index,
+                    },
+                )?,
+            )),
+            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
+        }
+    }
+
+    fn patched_references(
+        &self,
+        picture: &PictureSyntax,
+    ) -> Result<ReferenceFrames<'_>, RewriteError> {
+        match picture.picture_coding_type {
+            PictureCodingType::Intra => Ok(ReferenceFrames {
+                forward: None,
+                backward: None,
+            }),
+            PictureCodingType::Predictive => Ok(ReferenceFrames::forward_only(
+                self.patched_backward
+                    .as_ref()
+                    .or(self.source_backward.as_ref())
+                    .ok_or(RewriteError::MissingForwardReference {
+                        picture: picture.index,
+                    })?,
+            )),
+            PictureCodingType::Bidirectional => Ok(ReferenceFrames::bidirectional(
+                self.patched_forward
+                    .as_ref()
+                    .or(self.source_forward.as_ref())
+                    .ok_or(RewriteError::MissingBidirectionalReferences {
+                        picture: picture.index,
+                    })?,
+                self.patched_backward
+                    .as_ref()
+                    .or(self.source_backward.as_ref())
+                    .ok_or(RewriteError::MissingBidirectionalReferences {
+                        picture: picture.index,
+                    })?,
+            )),
+            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
+        }
+    }
+
+    fn active_references_drifted(&self, coding_type: PictureCodingType) -> bool {
+        match coding_type {
+            PictureCodingType::Intra => false,
+            PictureCodingType::Predictive => self.patched_backward.is_some(),
+            PictureCodingType::Bidirectional => {
+                self.patched_forward.is_some() || self.patched_backward.is_some()
+            }
+            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
+        }
+    }
+
+    fn rotate_patched_only(&mut self, coding_type: PictureCodingType, frame: FrameBuffer) {
+        match coding_type {
+            PictureCodingType::Intra | PictureCodingType::Predictive => {
+                self.patched_forward = self.patched_backward.take();
+                self.patched_backward = Some(frame);
+            }
+            PictureCodingType::Bidirectional => {}
+            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
+        }
+    }
+
+    fn rotate_dual(
+        &mut self,
+        coding_type: PictureCodingType,
+        source_frame: FrameBuffer,
+        patched_frame: Option<FrameBuffer>,
+    ) {
+        match coding_type {
+            PictureCodingType::Intra | PictureCodingType::Predictive => {
+                let drifted = patched_frame.filter(|patched| !frames_equal(&source_frame, patched));
+                self.source_forward = self.source_backward.take();
+                self.source_backward = Some(source_frame);
+                self.patched_forward = self.patched_backward.take();
+                self.patched_backward = drifted;
+            }
+            PictureCodingType::Bidirectional => {}
+            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
+        }
+    }
+}
+
+fn decode_picture(
+    picture: &PictureSyntax,
+    picture_bytes: &[u8],
+    params: IntraPictureParams,
+    matrices: &QuantiserMatrixState,
+    references: ReferenceFrames<'_>,
+    expected_mbs: usize,
+    stage: &'static str,
+) -> Result<FrameBuffer, RewriteError> {
+    let (frame, placed) = match picture.picture_coding_type {
+        PictureCodingType::Intra => {
+            decode_intra_picture_with_matrices(picture_bytes, params, matrices).map_err(
+                |source| RewriteError::Picture {
+                    picture: picture.index,
+                    stage,
+                    source,
+                },
+            )?
+        }
+        PictureCodingType::Predictive | PictureCodingType::Bidirectional => {
+            decode_inter_picture_with_matrices(
+                picture_bytes,
+                prediction_params(picture),
+                references,
+                matrices,
+            )
+            .map_err(|source| RewriteError::Picture {
+                picture: picture.index,
+                stage,
+                source,
+            })?
+        }
+        PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
+    };
+    if placed != expected_mbs {
+        return Err(RewriteError::IncompleteSliceCoverage {
+            picture: picture.index,
+            stage,
+            placed,
+            expected: expected_mbs,
         });
     }
+    Ok(frame)
+}
+
+fn frames_equal(a: &FrameBuffer, b: &FrameBuffer) -> bool {
+    a.width == b.width
+        && a.height == b.height
+        && a.chroma_format == b.chroma_format
+        && a.y.width() == b.y.width()
+        && a.y.height() == b.y.height()
+        && a.cb.width() == b.cb.width()
+        && a.cb.height() == b.cb.height()
+        && a.cr.width() == b.cr.width()
+        && a.cr.height() == b.cr.height()
+        && a.y.samples() == b.y.samples()
+        && a.cb.samples() == b.cb.samples()
+        && a.cr.samples() == b.cr.samples()
+}
+
+fn rewrite_pass(
+    source: &[u8],
+    syntax: &StreamSyntax,
+    forced_rows: &[ForcedSliceRow],
+    limits: Limits,
+    mut mode: RewriteMode<'_>,
+) -> Result<RewrittenStream, RewriteError> {
+    validate_rewrite_limits(source.len(), syntax, limits)?;
+    validate_source_and_syntax(source, syntax)?;
+    if let RewriteMode::DisplayFrames(desired_display_frames) = &mode {
+        if desired_display_frames.len() != syntax.pictures.len() {
+            return Err(RewriteError::FrameCount {
+                actual: desired_display_frames.len(),
+                expected: syntax.pictures.len(),
+            });
+        }
+    }
     let mut output = source.to_vec();
-    let mut forward_anchor: Option<FrameBuffer> = None;
-    let mut backward_anchor: Option<FrameBuffer> = None;
+    let mut anchors = AnchorState::default();
     let mut rewritten_pictures = 0usize;
     let mut rewritten_slices = 0usize;
     let mut full_picture_fallbacks = 0usize;
@@ -271,89 +570,103 @@ pub fn rewrite_display_frames_with_forced_rows_and_limits(
 
     for picture in &syntax.pictures {
         validate_writer_picture(picture)?;
-        let desired =
-            desired_display_frames
-                .get(picture.display_index)
-                .ok_or(RewriteError::DisplayMap {
-                    picture: picture.index,
-                    display: picture.display_index,
-                })?;
-        if !frame_planes_match_coded_geometry(
-            desired,
-            picture.width,
-            picture.height,
-            picture.chroma_format,
-            picture.progressive_sequence,
-        ) {
-            return Err(RewriteError::FrameGeometry {
-                picture: picture.index,
-                display: picture.display_index,
-            });
+        if picture.preceded_by_sequence_end {
+            anchors.reset();
         }
         let params = intra_params(picture);
         let matrices = quantiser_matrices(picture);
         let expected_mbs = picture.width.div_ceil(16)
             * coded_mb_rows(picture.height, picture.progressive_sequence);
         let picture_bytes = &output[picture.decode_range.clone()];
-        let references = match picture.picture_coding_type {
-            PictureCodingType::Intra => ReferenceFrames {
-                forward: None,
-                backward: None,
-            },
-            PictureCodingType::Predictive => {
-                ReferenceFrames::forward_only(backward_anchor.as_ref().ok_or(
-                    RewriteError::MissingForwardReference {
+
+        let (desired, source_frame, drifted_reconstruction): (
+            Cow<'_, FrameBuffer>,
+            Option<FrameBuffer>,
+            Option<FrameBuffer>,
+        ) = match &mut mode {
+            RewriteMode::DisplayFrames(desired_display_frames) => {
+                let desired = desired_display_frames.get(picture.display_index).ok_or(
+                    RewriteError::DisplayMap {
                         picture: picture.index,
+                        display: picture.display_index,
                     },
-                )?)
-            }
-            PictureCodingType::Bidirectional => ReferenceFrames::bidirectional(
-                forward_anchor
-                    .as_ref()
-                    .ok_or(RewriteError::MissingBidirectionalReferences {
+                )?;
+                if !frame_planes_match_coded_geometry(
+                    desired,
+                    picture.width,
+                    picture.height,
+                    picture.chroma_format,
+                    picture.progressive_sequence,
+                ) {
+                    return Err(RewriteError::FrameGeometry {
                         picture: picture.index,
-                    })?,
-                backward_anchor
-                    .as_ref()
-                    .ok_or(RewriteError::MissingBidirectionalReferences {
-                        picture: picture.index,
-                    })?,
-            ),
-            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
-        };
-        let (mut reconstruction, placed) = match picture.picture_coding_type {
-            PictureCodingType::Intra => {
-                decode_intra_picture_with_matrices(picture_bytes, params, &matrices).map_err(
-                    |source| RewriteError::Picture {
-                        picture: picture.index,
-                        stage: "source",
-                        source,
-                    },
-                )?
-            }
-            PictureCodingType::Predictive | PictureCodingType::Bidirectional => {
-                decode_inter_picture_with_matrices(
+                        display: picture.display_index,
+                    });
+                }
+                let references = anchors.patched_references(picture)?;
+                let reconstruction = decode_picture(
+                    picture,
                     picture_bytes,
-                    prediction_params(picture),
-                    references,
+                    params,
                     &matrices,
-                )
-                .map_err(|source| RewriteError::Picture {
-                    picture: picture.index,
-                    stage: "source",
-                    source,
-                })?
+                    references,
+                    expected_mbs,
+                    "source",
+                )?;
+                (Cow::Borrowed(desired), None, Some(reconstruction))
             }
-            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
+            RewriteMode::Overlay(overlay) => {
+                let source_refs = anchors.source_references(picture)?;
+                let source_frame = decode_picture(
+                    picture,
+                    picture_bytes,
+                    params,
+                    &matrices,
+                    source_refs,
+                    expected_mbs,
+                    "source",
+                )?;
+                let mut desired = source_frame.clone();
+                overlay(picture.display_index, &mut desired);
+                if !frame_planes_match_coded_geometry(
+                    &desired,
+                    picture.width,
+                    picture.height,
+                    picture.chroma_format,
+                    picture.progressive_sequence,
+                ) {
+                    return Err(RewriteError::FrameGeometry {
+                        picture: picture.index,
+                        display: picture.display_index,
+                    });
+                }
+                let drifted_reconstruction =
+                    if anchors.active_references_drifted(picture.picture_coding_type) {
+                        let patched_refs = anchors.patched_references(picture)?;
+                        Some(decode_picture(
+                            picture,
+                            picture_bytes,
+                            params,
+                            &matrices,
+                            patched_refs,
+                            expected_mbs,
+                            "source",
+                        )?)
+                    } else {
+                        None
+                    };
+                (
+                    Cow::Owned(desired),
+                    Some(source_frame),
+                    drifted_reconstruction,
+                )
+            }
         };
-        if placed != expected_mbs {
-            return Err(RewriteError::IncompleteSliceCoverage {
-                picture: picture.index,
-                stage: "source",
-                placed,
-                expected: expected_mbs,
-            });
-        }
+
+        let current_reconstruction: &FrameBuffer = drifted_reconstruction
+            .as_ref()
+            .or(source_frame.as_ref())
+            .expect("either drifted reconstruction or source frame is present");
 
         let rows: Vec<_> = picture
             .slices
@@ -362,20 +675,33 @@ pub fn rewrite_display_frames_with_forced_rows_and_limits(
                 forced_rows.contains(&ForcedSliceRow {
                     display_index: picture.display_index,
                     mb_row: slice.mb_row,
-                }) || row_differs(&reconstruction, desired, slice.mb_row)
+                }) || row_differs(current_reconstruction, desired.as_ref(), slice.mb_row)
             })
             .collect();
 
         // Fast path: unchanged picture needs no backup, rewrite, or replay decode.
         if rows.is_empty() {
-            rotate_anchors(
-                picture.picture_coding_type,
-                reconstruction,
-                &mut forward_anchor,
-                &mut backward_anchor,
-            );
+            match source_frame {
+                Some(source_frame) => anchors.rotate_dual(
+                    picture.picture_coding_type,
+                    source_frame,
+                    drifted_reconstruction,
+                ),
+                None => anchors.rotate_patched_only(
+                    picture.picture_coding_type,
+                    drifted_reconstruction.expect("display-frames mode decoded reconstruction"),
+                ),
+            }
             continue;
         }
+
+        let mut reconstruction = drifted_reconstruction.unwrap_or_else(|| {
+            source_frame
+                .as_ref()
+                .expect("overlay mode decoded source frame")
+                .clone()
+        });
+        let references = anchors.patched_references(picture)?;
 
         rewritten_pictures += 1;
         let mut groups: Vec<Vec<&SliceSyntax>> = Vec::new();
@@ -400,7 +726,13 @@ pub fn rewrite_display_frames_with_forced_rows_and_limits(
         );
         let mut overflowed = false;
         for group in &groups {
-            match encode_slice_group(picture, desired, &reconstruction, references, group) {
+            match encode_slice_group(
+                picture,
+                desired.as_ref(),
+                &reconstruction,
+                references,
+                group,
+            ) {
                 Ok(encoded) => {
                     apply_encoded_group(&mut output, &encoded);
                     carriers.push(rewrite_carrier(picture, group, &encoded, false));
@@ -429,16 +761,20 @@ pub fn rewrite_display_frames_with_forced_rows_and_limits(
                 PictureCodingType::Predictive | PictureCodingType::Bidirectional => {
                     encode_inter_slice_group_rate_distortion(
                         picture,
-                        desired,
+                        desired.as_ref(),
                         &reconstruction,
                         references,
                         &all_slices,
                         limits.max_dp_states,
                     )
                 }
-                PictureCodingType::Intra => {
-                    encode_slice_group(picture, desired, &reconstruction, references, &all_slices)
-                }
+                PictureCodingType::Intra => encode_slice_group(
+                    picture,
+                    desired.as_ref(),
+                    &reconstruction,
+                    references,
+                    &all_slices,
+                ),
                 PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
             };
             let encoded = match encoded {
@@ -481,49 +817,27 @@ pub fn rewrite_display_frames_with_forced_rows_and_limits(
         }
 
         if picture_omitted {
-            rotate_anchors(
-                picture.picture_coding_type,
-                reconstruction,
-                &mut forward_anchor,
-                &mut backward_anchor,
-            );
+            match source_frame {
+                Some(source_frame) => anchors.rotate_dual(
+                    picture.picture_coding_type,
+                    source_frame,
+                    Some(reconstruction),
+                ),
+                None => anchors.rotate_patched_only(picture.picture_coding_type, reconstruction),
+            }
             continue;
         }
 
         let replay_bytes = &output[picture.decode_range.clone()];
-        let (replay, replay_placed) = match picture.picture_coding_type {
-            PictureCodingType::Intra => {
-                decode_intra_picture_with_matrices(replay_bytes, params, &matrices).map_err(
-                    |source| RewriteError::Picture {
-                        picture: picture.index,
-                        stage: "rewritten",
-                        source,
-                    },
-                )?
-            }
-            PictureCodingType::Predictive | PictureCodingType::Bidirectional => {
-                decode_inter_picture_with_matrices(
-                    replay_bytes,
-                    prediction_params(picture),
-                    references,
-                    &matrices,
-                )
-                .map_err(|source| RewriteError::Picture {
-                    picture: picture.index,
-                    stage: "rewritten",
-                    source,
-                })?
-            }
-            PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
-        };
-        if replay_placed != expected_mbs {
-            return Err(RewriteError::IncompleteSliceCoverage {
-                picture: picture.index,
-                stage: "rewritten",
-                placed: replay_placed,
-                expected: expected_mbs,
-            });
-        }
+        let replay = decode_picture(
+            picture,
+            replay_bytes,
+            params,
+            &matrices,
+            references,
+            expected_mbs,
+            "rewritten",
+        )?;
         if picture.picture_coding_type != PictureCodingType::Intra {
             if let Some((plane, x, y, encoder, decoder)) =
                 first_frame_difference(&reconstruction, &replay)
@@ -539,12 +853,12 @@ pub fn rewrite_display_frames_with_forced_rows_and_limits(
             }
         }
 
-        rotate_anchors(
-            picture.picture_coding_type,
-            replay,
-            &mut forward_anchor,
-            &mut backward_anchor,
-        );
+        match source_frame {
+            Some(source_frame) => {
+                anchors.rotate_dual(picture.picture_coding_type, source_frame, Some(replay))
+            }
+            None => anchors.rotate_patched_only(picture.picture_coding_type, replay),
+        }
     }
     let changed_bytes = source
         .iter()
@@ -566,22 +880,6 @@ pub fn rewrite_display_frames_with_forced_rows_and_limits(
             carriers,
         },
     })
-}
-
-fn rotate_anchors(
-    coding_type: PictureCodingType,
-    frame: FrameBuffer,
-    forward_anchor: &mut Option<FrameBuffer>,
-    backward_anchor: &mut Option<FrameBuffer>,
-) {
-    match coding_type {
-        PictureCodingType::Intra | PictureCodingType::Predictive => {
-            *forward_anchor = backward_anchor.take();
-            *backward_anchor = Some(frame);
-        }
-        PictureCodingType::Bidirectional => {}
-        PictureCodingType::DcIntra => unreachable!("writer profile validated above"),
-    }
 }
 
 fn validate_rewrite_limits(
@@ -703,6 +1001,24 @@ pub fn rewrite_display_frames_with_gop_budgets_and_limits(
     budgets: &[GopBudget],
     limits: Limits,
 ) -> Result<RewrittenStream, RewriteError> {
+    rewrite_with_gop_budgets_inner(
+        source,
+        syntax,
+        forced_rows,
+        budgets,
+        limits,
+        RewriteMode::DisplayFrames(desired_display_frames),
+    )
+}
+
+fn rewrite_with_gop_budgets_inner(
+    source: &[u8],
+    syntax: &StreamSyntax,
+    forced_rows: &[ForcedSliceRow],
+    budgets: &[GopBudget],
+    limits: Limits,
+    mut mode: RewriteMode<'_>,
+) -> Result<RewrittenStream, RewriteError> {
     // Validate budgets up front consistently with GopBudgetManifest, even if
     // the first pass happens to have no omitted pictures.
     let mut budget_by_gop = BTreeMap::new();
@@ -726,13 +1042,7 @@ pub fn rewrite_display_frames_with_gop_budgets_and_limits(
         return Err(RewriteError::GopBudgetOverflow);
     }
 
-    let first = rewrite_display_frames_with_forced_rows_and_limits(
-        source,
-        syntax,
-        desired_display_frames,
-        forced_rows,
-        limits,
-    )?;
+    let first = rewrite_pass(source, syntax, forced_rows, limits, mode.reborrow())?;
     if first.report.omitted_pictures.is_empty() || budget_by_gop.is_empty() {
         return Ok(first);
     }
@@ -794,12 +1104,12 @@ pub fn rewrite_display_frames_with_gop_budgets_and_limits(
     let mut expanded_limits = limits;
     expanded_limits.max_input_bytes = limits.max_input_bytes.saturating_add(added);
     let mut expanded_syntax = parse_syntax_with_limits(&expanded, expanded_limits)?;
-    let mut rewritten = rewrite_display_frames_with_forced_rows_and_limits(
+    let mut rewritten = rewrite_pass(
         &expanded,
         &expanded_syntax,
-        desired_display_frames,
         forced_rows,
         expanded_limits,
+        mode.reborrow(),
     )?;
     // An expanded anchor can consume almost its entire GOP donation and make
     // a following transition B-picture newly require a few bytes. Move only
@@ -826,12 +1136,12 @@ pub fn rewrite_display_frames_with_gop_budgets_and_limits(
             .entry(transfer.recipient_picture)
             .or_default() += transfer.bytes;
         expanded_syntax = parse_syntax_with_limits(&expanded, expanded_limits)?;
-        rewritten = rewrite_display_frames_with_forced_rows_and_limits(
+        rewritten = rewrite_pass(
             &expanded,
             &expanded_syntax,
-            desired_display_frames,
             forced_rows,
             expanded_limits,
+            mode.reborrow(),
         )?;
     }
     let mut final_expansions: Vec<_> = allocation_by_picture

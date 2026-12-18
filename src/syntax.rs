@@ -115,6 +115,10 @@ pub struct PictureSyntax {
     pub(crate) height: usize,
     pub(crate) chroma_format: ChromaFormat,
     pub(crate) progressive_sequence: bool,
+    /// Whether a `sequence_end_code` (`0x000001b7`) occurred between the
+    /// previous coded picture and this picture, resetting MPEG-2 reference
+    /// anchors.
+    pub(crate) preceded_by_sequence_end: bool,
     pub(crate) intra_weight: [[u8; 8]; 8],
     pub(crate) non_intra_weight: [[u8; 8]; 8],
     pub(crate) intra_chroma_weight: [[u8; 8]; 8],
@@ -445,6 +449,7 @@ pub fn parse_syntax_with_limits(bytes: &[u8], limits: Limits) -> Result<StreamSy
                 max: limits.max_pictures,
             });
         }
+        let preceded_by_sequence_end = saw_sequence_end;
         if saw_sequence_end {
             sequence_ends_before.push(pictures.len());
             saw_sequence_end = false;
@@ -577,6 +582,7 @@ pub fn parse_syntax_with_limits(bytes: &[u8], limits: Limits) -> Result<StreamSy
             height: usize::from(sequence.vertical_size),
             chroma_format: sequence.extension.chroma_format,
             progressive_sequence: sequence.extension.progressive_sequence,
+            preceded_by_sequence_end,
             intra_weight: matrices.intra_luma,
             non_intra_weight: matrices.non_intra_luma,
             intra_chroma_weight: matrices.intra_chroma,

@@ -2,11 +2,12 @@ use mpeg2_subpatch::{
     census, census_with_limits, decode, decode_with_limits, encode_inter_slice, encode_intra_slice,
     parse_syntax, parse_syntax_with_limits, rewrite_display_frames,
     rewrite_display_frames_with_forced_rows_and_limits, rewrite_display_frames_with_gop_budgets,
-    rewrite_display_frames_with_gop_budgets_and_limits, CensusError, ChromaFormat, CodecError,
-    DecodeError, EncodeError, FrameBuffer, FrameMotion, GopBudget, InterError, InterSliceParams,
-    IntraSliceParams, Limits, ManifestError, MotionVectorPel, PictureCodingExtension,
-    PictureCodingType, PictureStructure, Plane, ReferenceFrames, RewriteError, SyntaxError,
-    WriterProfileError, MAX_WRITER_HEIGHT,
+    rewrite_display_frames_with_gop_budgets_and_limits, rewrite_with_overlay,
+    rewrite_with_overlay_and_gop_budgets, rewrite_with_overlay_and_limits, CensusError,
+    ChromaFormat, CodecError, DecodeError, EncodeError, FrameBuffer, FrameMotion, GopBudget,
+    InterError, InterSliceParams, IntraSliceParams, Limits, ManifestError, MotionVectorPel,
+    PictureCodingExtension, PictureCodingType, PictureStructure, Plane, ReferenceFrames,
+    RewriteError, SyntaxError, WriterProfileError, MAX_WRITER_HEIGHT,
 };
 use oxideav_mpeg12video::frame_assembly::IntraPictureParams;
 use oxideav_mpeg12video::inter_encoder::{encode_i_p_b, encode_i_then_p, encode_i_then_p_copy};
@@ -625,4 +626,209 @@ fn extreme_geometry_dimensions_return_error_without_overflow() {
     );
     let err = encode_intra_slice(&frame, params, 0, 8).unwrap_err();
     assert!(matches!(err, EncodeError::Geometry), "got {err:?}");
+}
+
+#[test]
+fn streaming_overlay_matches_display_frames_bit_for_bit_on_i_p_b_and_drift_cancellation() {
+    let params = IntraPictureParams::new(
+        32,
+        16,
+        ChromaFormat::Yuv420,
+        true,
+        0,
+        false,
+        false,
+        false,
+        true,
+    );
+    let stream = encode_i_p_b(
+        &sample_frame(32, 16, ChromaFormat::Yuv420, 0),
+        &sample_frame(32, 16, ChromaFormat::Yuv420, 10),
+        &sample_frame(32, 16, ChromaFormat::Yuv420, 20),
+        params,
+        8,
+        3,
+        2,
+    )
+    .unwrap();
+    let clean_frames: Vec<_> = decode(&stream)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.frame)
+        .collect();
+    assert_eq!(clean_frames.len(), 3);
+
+    // Cue-start on I (display 0), steady-cue on B (display 1), cue-end on P (display 2).
+    // If patched reconstruction were passed to the callback instead of the clean source
+    // frame, display 1 would double-burn and display 2 would fail to cancel drift.
+    let apply_cue = |display_index: usize, frame: &mut FrameBuffer| {
+        if display_index == 0 || display_index == 1 {
+            for y in 4..12 {
+                for x in 6..26 {
+                    let sample = frame.y.get(x, y).unwrap().saturating_add(24);
+                    frame.y.put_sample(x, y, sample);
+                }
+            }
+        }
+    };
+
+    let mut desired = clean_frames.clone();
+    for (display_index, frame) in desired.iter_mut().enumerate() {
+        apply_cue(display_index, frame);
+    }
+
+    let batched = rewrite_display_frames(&stream, &desired).unwrap();
+    let streaming = rewrite_with_overlay(&stream, |display_index, frame| {
+        // Verify callback receives the clean unpatched source frame, never drifted pixels.
+        assert_eq!(frame.y.samples(), clean_frames[display_index].y.samples());
+        assert_eq!(frame.cb.samples(), clean_frames[display_index].cb.samples());
+        assert_eq!(frame.cr.samples(), clean_frames[display_index].cr.samples());
+        apply_cue(display_index, frame);
+    })
+    .unwrap();
+
+    assert_eq!(streaming.bytes, batched.bytes);
+    assert_eq!(streaming.report, batched.report);
+    assert!(streaming.report.rewritten_pictures >= 2);
+    assert!(streaming.report.changed_bytes > 0);
+    assert_eq!(decode(&streaming.bytes).unwrap().len(), 3);
+
+    // Also verify no-op streaming rewrite is byte-identical.
+    let noop = rewrite_with_overlay(&stream, |_, _| {}).unwrap();
+    assert_eq!(noop.bytes, stream);
+    assert_eq!(noop.report.changed_bytes, 0);
+    assert_eq!(noop.report.rewritten_pictures, 0);
+}
+
+#[test]
+fn streaming_overlay_matches_display_frames_bit_for_bit_on_multi_gop_expansion() {
+    let params = IntraPictureParams::new(
+        32,
+        16,
+        ChromaFormat::Yuv420,
+        true,
+        0,
+        false,
+        false,
+        false,
+        true,
+    );
+    let gop0 =
+        encode_i_then_p_copy(&sample_frame(32, 16, ChromaFormat::Yuv420, 0), params, 8).unwrap();
+    let gop1 =
+        encode_i_then_p_copy(&sample_frame(32, 16, ChromaFormat::Yuv420, 7), params, 8).unwrap();
+
+    // Two concatenated sequences separated by 0x000001b7 (sequence_end_code).
+    let mut source = Vec::with_capacity(gop0.len() + gop1.len());
+    source.extend_from_slice(&gop0);
+    source.extend_from_slice(&gop1);
+    let syntax = parse_syntax(&source).unwrap();
+
+    let apply_overflow_pattern = |display_index: usize, frame: &mut FrameBuffer| {
+        if display_index == 1 || display_index == 3 {
+            for y in 0..16 {
+                for x in 0..32 {
+                    frame
+                        .y
+                        .put_sample(x, y, if (x + y) % 2 == 0 { 16 } else { 235 });
+                }
+            }
+        }
+    };
+
+    let mut desired: Vec<_> = decode(&source)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.frame)
+        .collect();
+    for (display_index, frame) in desired.iter_mut().enumerate() {
+        apply_overflow_pattern(display_index, frame);
+    }
+
+    let fixed = rewrite_with_overlay(&source, apply_overflow_pattern).unwrap();
+    assert_eq!(fixed.report.omitted_pictures.len(), 2);
+    let budgets = vec![
+        GopBudget {
+            gop_index: 0,
+            extra_bytes: fixed.report.omitted_pictures[0].minimum_encoded_bytes
+                - fixed.report.omitted_pictures[0].allocation_bytes,
+        },
+        GopBudget {
+            gop_index: 1,
+            extra_bytes: fixed.report.omitted_pictures[1].minimum_encoded_bytes
+                - fixed.report.omitted_pictures[1].allocation_bytes,
+        },
+    ];
+
+    let batched = rewrite_display_frames_with_gop_budgets_and_limits(
+        &source,
+        &syntax,
+        &desired,
+        &[],
+        &budgets,
+        Limits::default(),
+    )
+    .unwrap();
+
+    let mut callback_invocations = 0usize;
+    let streaming = rewrite_with_overlay_and_gop_budgets(
+        &source,
+        &syntax,
+        &[],
+        &budgets,
+        Limits::default(),
+        |display_index, frame| {
+            callback_invocations += 1;
+            apply_overflow_pattern(display_index, frame);
+        },
+    )
+    .unwrap();
+
+    assert_eq!(streaming.bytes, batched.bytes);
+    assert_eq!(streaming.report, batched.report);
+    assert!(streaming.report.omitted_pictures.is_empty());
+    assert_eq!(streaming.report.gop_expansions.len(), 2);
+    // Callback must have been called across both the initial pass and the expanded retry pass.
+    assert!(callback_invocations >= 8);
+}
+
+#[test]
+fn streaming_overlay_rejects_corrupted_plane_geometry_from_callback() {
+    let params = IntraPictureParams::new(
+        32,
+        16,
+        ChromaFormat::Yuv420,
+        true,
+        0,
+        false,
+        false,
+        false,
+        true,
+    );
+    let stream =
+        encode_i_then_p_copy(&sample_frame(32, 16, ChromaFormat::Yuv420, 0), params, 8).unwrap();
+    let syntax = parse_syntax(&stream).unwrap();
+
+    let err = rewrite_with_overlay_and_limits(
+        &stream,
+        &syntax,
+        &[],
+        Limits::default(),
+        |display_index, frame| {
+            if display_index == 0 {
+                frame.y = Plane::new(16, 16);
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RewriteError::FrameGeometry {
+                picture: 0,
+                display: 0
+            }
+        ),
+        "expected FrameGeometry error, got {err:?}"
+    );
 }

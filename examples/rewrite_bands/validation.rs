@@ -8,31 +8,26 @@ pub(super) fn checked_area(
         .ok_or_else(|| format!("{name} dimensions overflow usize").into())
 }
 
-pub(super) fn validate_constant_geometry(
-    decoded: &[mpeg2_subpatch::DecodedFrame],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(first) = decoded.first().map(|decoded| &decoded.frame) else {
-        return Err("source stream decoded no frames".into());
+pub(super) fn validate_constant_syntax_geometry(
+    syntax: &mpeg2_subpatch::StreamSyntax,
+) -> Result<(usize, usize, mpeg2_subpatch::ChromaFormat), Box<dyn std::error::Error>> {
+    let Some(first) = syntax.pictures().first() else {
+        return Err("source stream contains no coded pictures".into());
     };
-    for (display_index, decoded) in decoded.iter().enumerate().skip(1) {
-        let frame = &decoded.frame;
-        if frame.width != first.width
-            || frame.height != first.height
-            || frame.chroma_format != first.chroma_format
-            || frame.y.width() != first.y.width()
-            || frame.y.height() != first.y.height()
-            || frame.cb.width() != first.cb.width()
-            || frame.cb.height() != first.cb.height()
-            || frame.cr.width() != first.cr.width()
-            || frame.cr.height() != first.cr.height()
+    for picture in syntax.pictures().iter().skip(1) {
+        if picture.width() != first.width()
+            || picture.height() != first.height()
+            || picture.chroma_format() != first.chroma_format()
+            || picture.progressive_sequence() != first.progressive_sequence()
         {
             return Err(format!(
-                "display frame {display_index} changes video geometry; matched raw YUV rewriting requires one constant geometry"
+                "display frame {} changes video geometry; matched raw YUV rewriting requires one constant geometry",
+                picture.display_index()
             )
             .into());
         }
     }
-    Ok(())
+    Ok((first.width(), first.height(), first.chroma_format()))
 }
 
 fn validate_display_indices(
@@ -64,42 +59,16 @@ fn validate_display_indices(
         .collect()
 }
 
-pub(super) fn validate_display_map(
+pub(super) fn validate_syntax_display_map(
     syntax: &mpeg2_subpatch::StreamSyntax,
-    decoded: &[mpeg2_subpatch::DecodedFrame],
 ) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
-    if syntax.pictures().len() != decoded.len() {
-        return Err(format!(
-            "syntax has {} coded pictures but decoder returned {} display frames",
-            syntax.pictures().len(),
-            decoded.len()
-        )
-        .into());
-    }
-    let coded_by_display = validate_display_indices(
+    validate_display_indices(
         syntax
             .pictures()
             .iter()
             .map(|picture| picture.display_index()),
-        decoded.len(),
-    )?;
-    for (display_index, decoded) in decoded.iter().enumerate() {
-        let picture = &syntax.pictures()[coded_by_display[display_index]];
-        if decoded.temporal_reference != picture.temporal_reference()
-            || decoded.picture_coding_type != picture.picture_coding_type()
-        {
-            return Err(format!(
-                "display frame {display_index} disagrees with coded picture {}: decoder temporal/type {}/{:?}, syntax {}/{:?}",
-                picture.index(),
-                decoded.temporal_reference,
-                decoded.picture_coding_type,
-                picture.temporal_reference(),
-                picture.picture_coding_type(),
-            )
-            .into());
-        }
-    }
-    Ok(coded_by_display)
+        syntax.pictures().len(),
+    )
 }
 
 #[cfg(test)]

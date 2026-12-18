@@ -1,9 +1,11 @@
 /// Resource and safety limits for parsing, decoding, and rewriting MPEG-2
 /// elementary streams.
 ///
-/// The crate currently operates on whole elementary streams and decoded frame
-/// sequences in memory. Configure `Limits` when processing untrusted or very
-/// large streams to bound memory consumption and optimization work.
+/// While [`crate::rewrite_with_overlay`] processes frames in `O(1)` frame
+/// memory, [`crate::decode`] and [`crate::rewrite_display_frames`] materialise
+/// decoded frame sequences in memory. Configure `Limits` when processing
+/// untrusted or very large streams to bound memory consumption and
+/// optimization work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {

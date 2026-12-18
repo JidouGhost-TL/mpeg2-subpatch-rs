@@ -11,6 +11,28 @@
 //!
 //! # Example
 //!
+//! For arbitrary-length streams, prefer the `O(1)`-frame-memory streaming
+//! callback API ([`rewrite_with_overlay`], [`rewrite_with_overlay_and_limits`],
+//! [`rewrite_with_overlay_and_gop_budgets`]), which decodes each clean source
+//! frame on the fly without materialising the full decoded sequence in memory:
+//!
+//! ```rust,no_run
+//! use mpeg2_subpatch::rewrite_with_overlay;
+//!
+//! fn patch_stream(source_m2v: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+//!     let rewritten = rewrite_with_overlay(source_m2v, |display_index, frame| {
+//!         // Modify pixels in `frame` for selected display-order frames...
+//!         let _ = (display_index, frame);
+//!     })?;
+//!     Ok(rewritten.bytes)
+//! }
+//! ```
+//!
+//! Lower-level helpers such as [`correction_sample`], [`FrameDelta`],
+//! [`GopBudgetManifest`], and [`Limits`] can also be used directly (and
+//! [`decode`] / [`rewrite_display_frames`] remain available for short clips and
+//! tests where materialising all frames in memory is convenient):
+//!
 //! ```rust
 //! use mpeg2_subpatch::{correction_sample, ChromaFormat, FrameDelta, GopBudget, GopBudgetManifest, Limits};
 //!
@@ -66,6 +88,7 @@ pub use rewrite::{
     rewrite_display_frames, rewrite_display_frames_with_forced_rows,
     rewrite_display_frames_with_forced_rows_and_limits, rewrite_display_frames_with_gop_budgets,
     rewrite_display_frames_with_gop_budgets_and_limits, rewrite_display_frames_with_syntax,
+    rewrite_with_overlay, rewrite_with_overlay_and_gop_budgets, rewrite_with_overlay_and_limits,
     ForcedSliceRow, GopBudget, GopExpansion, OmittedPicture, RewriteCarrier, RewriteError,
     RewriteReport, RewrittenStream,
 };

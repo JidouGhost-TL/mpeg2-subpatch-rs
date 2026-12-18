@@ -29,7 +29,9 @@ While `parse_syntax`, `decode`, and `census` accept broader MPEG-2 elementary st
 
 ## Memory model and resource limits
 
-`decode`, `parse_syntax`, and `rewrite_display_frames*` currently operate on whole elementary streams and decoded frame sequences in memory. For large or untrusted inputs, use the `*_with_limits` entry points (`parse_syntax_with_limits`, `decode_with_limits`, `census_with_limits`, `rewrite_display_frames_with_forced_rows_and_limits`, `rewrite_display_frames_with_gop_budgets_and_limits`) with a customized `Limits` struct to cap input bytes, picture/slice counts, dimensions, decoded frame memory, GOP expansion bytes, and rate-distortion DP states.
+For arbitrary-length streams, prefer the `O(1)`-frame-memory streaming callback API (`rewrite_with_overlay`, `rewrite_with_overlay_and_limits`, `rewrite_with_overlay_and_gop_budgets`). Each coded picture's clean source frame is decoded on the fly using a constant-size anchor window, passed to your overlay callback by `display_index`, and discarded immediately after rewriting—untouched GOPs decode each picture only once and never materialise the full frame sequence in RAM.
+
+`decode` and `rewrite_display_frames*` materialise all decoded frames in memory and remain convenient for short clips and tests. For large or untrusted inputs, use the `*_with_limits` entry points (`parse_syntax_with_limits`, `decode_with_limits`, `census_with_limits`, `rewrite_with_overlay_and_limits`, `rewrite_with_overlay_and_gop_budgets`, `rewrite_display_frames_with_forced_rows_and_limits`, `rewrite_display_frames_with_gop_budgets_and_limits`) with a customized `Limits` struct to cap input bytes, picture/slice counts, dimensions, decoded frame memory, GOP expansion bytes, and rate-distortion DP states.
 
 ## Quick start
 
@@ -40,25 +42,20 @@ Add `mpeg2-subpatch` to your `Cargo.toml`:
 mpeg2-subpatch = "0.1"
 ```
 
-Decode an MPEG-2 elementary stream, modify desired display-order frames, and rewrite only the changed slices:
+Rewrite only the changed slices of an MPEG-2 elementary stream in `O(1)` frame memory using the streaming overlay callback:
 
 ```rust,no_run
-use mpeg2_subpatch::{decode, parse_syntax, rewrite_display_frames_with_syntax};
+use mpeg2_subpatch::rewrite_with_overlay;
 
 fn patch_stream(source_m2v: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let syntax = parse_syntax(source_m2v)?;
-    let mut desired: Vec<_> = decode(source_m2v)?
-        .into_iter()
-        .map(|decoded| decoded.frame)
-        .collect();
-
-    // Modify pixels in `desired` (for example, burning in a subtitle band
-    // on selected display-order frames)...
-
-    let rewritten = rewrite_display_frames_with_syntax(source_m2v, &syntax, &desired)?;
+    let rewritten = rewrite_with_overlay(source_m2v, |display_index, frame| {
+        // Modify pixels in `frame` (for example, burning in a subtitle band
+        // on selected display-order frames)...
+        let _ = (display_index, frame);
+    })?;
     if !rewritten.report.omitted_pictures.is_empty() {
         return Err(format!(
-            "{} requested pictures could not fit their fixed carriers (consider GOP budgets)",
+            "{} requested pictures could not fit their fixed carriers (consider rewrite_with_overlay_and_gop_budgets)",
             rewritten.report.omitted_pictures.len()
         )
         .into());
@@ -73,6 +70,8 @@ fn patch_stream(source_m2v: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>
     Ok(rewritten.bytes)
 }
 ```
+
+For short clips or tests where holding all decoded frames in memory is convenient, `decode` + `rewrite_display_frames` / `rewrite_display_frames_with_syntax` are also available.
 
 ## Examples
 
