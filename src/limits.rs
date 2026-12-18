@@ -86,8 +86,19 @@ pub(crate) fn frame_planes_match_coded_geometry(
     {
         return false;
     }
-    let coded_w = expected_width.div_ceil(16) * 16;
-    let coded_h = coded_mb_rows(expected_height, progressive_sequence) * 16;
+    let Some(coded_w) = expected_width.div_ceil(16).checked_mul(16) else {
+        return false;
+    };
+    let Some(coded_h) = (if progressive_sequence {
+        expected_height.div_ceil(16).checked_mul(16)
+    } else {
+        expected_height
+            .div_ceil(32)
+            .checked_mul(2)
+            .and_then(|rows| rows.checked_mul(16))
+    }) else {
+        return false;
+    };
     let (shift_x, shift_y) = oxideav_mpeg12video::frame_assembly::chroma_shift(expected_chroma);
     let coded_cw = coded_w >> shift_x;
     let coded_ch = coded_h >> shift_y;

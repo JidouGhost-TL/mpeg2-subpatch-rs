@@ -539,3 +539,90 @@ fn sequence_end_plus_explicit_gop_header_coalesces_to_contiguous_gop_indices() {
     assert_eq!(rewritten.report.gop_expansions[0].gop_index, 1);
     assert_eq!(decode(&rewritten.bytes).unwrap().len(), 4);
 }
+
+#[test]
+fn undersized_inter_reference_planes_return_geometry_error() {
+    use mpeg2_subpatch::{
+        encode_inter_slice, EncodeError, FrameMotion, InterSliceParams, MotionVectorPel,
+        PictureCodingType, ReferenceFrames,
+    };
+
+    let valid = FrameBuffer::new(32, 16, ChromaFormat::Yuv420);
+    let mut recon = valid.clone();
+    let mut bad_fwd_chroma = valid.clone();
+    bad_fwd_chroma.cb = Plane::new(8, 8); // expected 16x8 for 32x16 4:2:0
+
+    let mut bad_bwd_luma = valid.clone();
+    bad_bwd_luma.y = Plane::new(16, 16); // expected 32x16
+
+    let weight = [[16u8; 8]; 8];
+    let p_params = InterSliceParams {
+        width: 32,
+        height: 16,
+        chroma_format: ChromaFormat::Yuv420,
+        picture_coding_type: PictureCodingType::Predictive,
+        forward_f_code_horizontal: 1,
+        forward_f_code_vertical: 1,
+        backward_f_code_horizontal: 15,
+        backward_f_code_vertical: 15,
+        frame_pred_frame_dct: true,
+        q_scale_type: false,
+        alternate_scan: false,
+        non_intra_weight: &weight,
+    };
+    let motions = [FrameMotion::forward(MotionVectorPel::new(0, 0)); 2];
+    let err = encode_inter_slice(
+        &valid,
+        &mut recon,
+        ReferenceFrames {
+            forward: Some(&bad_fwd_chroma),
+            backward: None,
+        },
+        p_params,
+        0,
+        8,
+        &motions,
+    )
+    .unwrap_err();
+    assert!(matches!(err, EncodeError::Geometry), "got {err:?}");
+
+    let b_params = InterSliceParams {
+        picture_coding_type: PictureCodingType::Bidirectional,
+        backward_f_code_horizontal: 1,
+        backward_f_code_vertical: 1,
+        ..p_params
+    };
+    let b_motions =
+        [FrameMotion::bidirectional(MotionVectorPel::new(0, 0), MotionVectorPel::new(0, 0)); 2];
+    let err = encode_inter_slice(
+        &valid,
+        &mut recon,
+        ReferenceFrames {
+            forward: Some(&valid),
+            backward: Some(&bad_bwd_luma),
+        },
+        b_params,
+        0,
+        8,
+        &b_motions,
+    )
+    .unwrap_err();
+    assert!(matches!(err, EncodeError::Geometry), "got {err:?}");
+}
+
+#[test]
+fn extreme_geometry_dimensions_return_error_without_overflow() {
+    use mpeg2_subpatch::{encode_intra_slice, EncodeError, IntraSliceParams, PictureCodingType};
+
+    let mut frame = FrameBuffer::new(16, 16, ChromaFormat::Yuv420);
+    frame.width = usize::MAX;
+    frame.height = usize::MAX;
+    let params = IntraSliceParams::defaults(
+        PictureCodingType::Intra,
+        usize::MAX,
+        usize::MAX,
+        ChromaFormat::Yuv420,
+    );
+    let err = encode_intra_slice(&frame, params, 0, 8).unwrap_err();
+    assert!(matches!(err, EncodeError::Geometry), "got {err:?}");
+}

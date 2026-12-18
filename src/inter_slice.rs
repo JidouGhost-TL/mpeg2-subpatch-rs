@@ -165,6 +165,24 @@ fn encode_inter_slice_impl(
             params.chroma_format,
             true,
         )
+        || references.forward.is_some_and(|reference| {
+            !frame_planes_match_coded_geometry(
+                reference,
+                params.width,
+                params.height,
+                params.chroma_format,
+                true,
+            )
+        })
+        || references.backward.is_some_and(|reference| {
+            !frame_planes_match_coded_geometry(
+                reference,
+                params.width,
+                params.height,
+                params.chroma_format,
+                true,
+            )
+        })
     {
         return Err(EncodeError::Geometry);
     }
@@ -405,6 +423,24 @@ pub(crate) fn select_inter_slice_motions(
             params.chroma_format,
             true,
         )
+        || references.forward.is_some_and(|reference| {
+            !frame_planes_match_coded_geometry(
+                reference,
+                params.width,
+                params.height,
+                params.chroma_format,
+                true,
+            )
+        })
+        || references.backward.is_some_and(|reference| {
+            !frame_planes_match_coded_geometry(
+                reference,
+                params.width,
+                params.height,
+                params.chroma_format,
+                true,
+            )
+        })
     {
         return Err(EncodeError::Geometry);
     }
