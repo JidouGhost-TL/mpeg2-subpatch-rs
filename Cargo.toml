@@ -1,0 +1,21 @@
+[package]
+name = "mpeg2-subpatch"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/JidouGhost-TL/mpeg2-subpatch-rs"
+description = "Slice-level MPEG-2 residual rewriting and drift compensation for minimal-diff subtitle and overlay patching"
+keywords = ["mpeg2", "video", "subtitles", "patching", "codec"]
+categories = ["multimedia::video", "multimedia::encoding"]
+
+[dependencies]
+oxideav-core = "0.1"
+oxideav-mpeg12video = "0.0.15"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
+sha2 = "0.10"
