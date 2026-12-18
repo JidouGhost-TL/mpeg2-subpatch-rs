@@ -10,7 +10,7 @@ use oxideav_mpeg12video::picture_reconstruction::{
 use oxideav_mpeg12video::quant_matrix_extension::QuantiserMatrixState;
 
 use crate::inter_slice::{encode_inter_slice_with_selected_motions, select_inter_slice_motions};
-use crate::limits::{coded_mb_rows, Limits};
+use crate::limits::{coded_mb_rows, frame_planes_match_coded_geometry, Limits};
 use crate::syntax::{validate_display_bijection, validate_writer_picture, WriterProfileError};
 use crate::{
     encode_intra_slice, parse_syntax_with_limits, EncodeError, FrameBuffer, FrameMotion,
@@ -45,6 +45,14 @@ pub enum RewriteError {
     },
     #[error("target has {actual} frames; source has {expected}")]
     FrameCount { actual: usize, expected: usize },
+    #[error("desired frame {display} for picture {picture} does not match the picture's coded plane geometry")]
+    FrameGeometry { picture: usize, display: usize },
+    #[error("MPEG-2 rewrite exceeds configured {limit} limit ({actual} > {max})")]
+    LimitExceeded {
+        limit: &'static str,
+        actual: usize,
+        max: usize,
+    },
     #[error("invalid or duplicate MPEG-2 GOP budget {extra_bytes} for GOP {gop_index}")]
     InvalidGopBudget {
         gop_index: usize,
@@ -241,6 +249,7 @@ pub fn rewrite_display_frames_with_forced_rows_and_limits(
     forced_rows: &[ForcedSliceRow],
     limits: Limits,
 ) -> Result<RewrittenStream, RewriteError> {
+    validate_rewrite_limits(source.len(), syntax, limits)?;
     validate_source_and_syntax(source, syntax)?;
     if desired_display_frames.len() != syntax.pictures.len() {
         return Err(RewriteError::FrameCount {
@@ -269,6 +278,18 @@ pub fn rewrite_display_frames_with_forced_rows_and_limits(
                     picture: picture.index,
                     display: picture.display_index,
                 })?;
+        if !frame_planes_match_coded_geometry(
+            desired,
+            picture.width,
+            picture.height,
+            picture.chroma_format,
+            picture.progressive_sequence,
+        ) {
+            return Err(RewriteError::FrameGeometry {
+                picture: picture.index,
+                display: picture.display_index,
+            });
+        }
         let params = intra_params(picture);
         let matrices = quantiser_matrices(picture);
         let expected_mbs = picture.width.div_ceil(16)
@@ -563,6 +584,53 @@ fn rotate_anchors(
     }
 }
 
+fn validate_rewrite_limits(
+    input_bytes: usize,
+    syntax: &StreamSyntax,
+    limits: Limits,
+) -> Result<(), RewriteError> {
+    if input_bytes > limits.max_input_bytes {
+        return Err(RewriteError::LimitExceeded {
+            limit: "max_input_bytes",
+            actual: input_bytes,
+            max: limits.max_input_bytes,
+        });
+    }
+    if syntax.pictures.len() > limits.max_pictures {
+        return Err(RewriteError::LimitExceeded {
+            limit: "max_pictures",
+            actual: syntax.pictures.len(),
+            max: limits.max_pictures,
+        });
+    }
+    let mut total_slices = 0usize;
+    for picture in &syntax.pictures {
+        if picture.width > limits.max_width {
+            return Err(RewriteError::LimitExceeded {
+                limit: "max_width",
+                actual: picture.width,
+                max: limits.max_width,
+            });
+        }
+        if picture.height > limits.max_height {
+            return Err(RewriteError::LimitExceeded {
+                limit: "max_height",
+                actual: picture.height,
+                max: limits.max_height,
+            });
+        }
+        total_slices = total_slices.saturating_add(picture.slices.len());
+        if total_slices > limits.max_slices {
+            return Err(RewriteError::LimitExceeded {
+                limit: "max_slices",
+                actual: total_slices,
+                max: limits.max_slices,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn validate_source_and_syntax(source: &[u8], syntax: &StreamSyntax) -> Result<(), RewriteError> {
     if !syntax.matches_source(source) {
         return Err(RewriteError::InvalidSyntax {
@@ -723,15 +791,15 @@ pub fn rewrite_display_frames_with_gop_budgets_and_limits(
         .iter()
         .map(|&(_, picture_index, _, extra_bytes)| (picture_index, extra_bytes))
         .collect();
-    let mut parse_limits = limits;
-    parse_limits.max_input_bytes = parse_limits.max_input_bytes.max(expanded.len());
-    let mut expanded_syntax = parse_syntax_with_limits(&expanded, parse_limits)?;
+    let mut expanded_limits = limits;
+    expanded_limits.max_input_bytes = limits.max_input_bytes.saturating_add(added);
+    let mut expanded_syntax = parse_syntax_with_limits(&expanded, expanded_limits)?;
     let mut rewritten = rewrite_display_frames_with_forced_rows_and_limits(
         &expanded,
         &expanded_syntax,
         desired_display_frames,
         forced_rows,
-        limits,
+        expanded_limits,
     )?;
     // An expanded anchor can consume almost its entire GOP donation and make
     // a following transition B-picture newly require a few bytes. Move only
@@ -757,13 +825,13 @@ pub fn rewrite_display_frames_with_gop_budgets_and_limits(
         *allocation_by_picture
             .entry(transfer.recipient_picture)
             .or_default() += transfer.bytes;
-        expanded_syntax = parse_syntax_with_limits(&expanded, parse_limits)?;
+        expanded_syntax = parse_syntax_with_limits(&expanded, expanded_limits)?;
         rewritten = rewrite_display_frames_with_forced_rows_and_limits(
             &expanded,
             &expanded_syntax,
             desired_display_frames,
             forced_rows,
-            limits,
+            expanded_limits,
         )?;
     }
     let mut final_expansions: Vec<_> = allocation_by_picture

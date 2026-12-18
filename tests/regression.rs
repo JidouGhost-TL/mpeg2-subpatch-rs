@@ -1,8 +1,12 @@
 use mpeg2_subpatch::{
-    census, decode, parse_syntax, rewrite_display_frames, rewrite_display_frames_with_gop_budgets,
-    ChromaFormat, CodecError, FrameBuffer, GopBudget, InterError, Limits, ManifestError,
-    PictureCodingExtension, PictureCodingType, PictureStructure, RewriteError, WriterProfileError,
-    MAX_WRITER_HEIGHT,
+    census, census_with_limits, decode, decode_with_limits, encode_inter_slice, encode_intra_slice,
+    parse_syntax, parse_syntax_with_limits, rewrite_display_frames,
+    rewrite_display_frames_with_forced_rows_and_limits, rewrite_display_frames_with_gop_budgets,
+    rewrite_display_frames_with_gop_budgets_and_limits, CensusError, ChromaFormat, CodecError,
+    DecodeError, EncodeError, FrameBuffer, FrameMotion, GopBudget, InterError, InterSliceParams,
+    IntraSliceParams, Limits, ManifestError, MotionVectorPel, PictureCodingExtension,
+    PictureCodingType, PictureStructure, Plane, ReferenceFrames, RewriteError, SyntaxError,
+    WriterProfileError, MAX_WRITER_HEIGHT,
 };
 use oxideav_mpeg12video::frame_assembly::IntraPictureParams;
 use oxideav_mpeg12video::inter_encoder::{encode_i_p_b, encode_i_then_p, encode_i_then_p_copy};
@@ -83,7 +87,8 @@ fn two_independently_expanded_gops_report_exact_source_and_output_coordinates() 
     assert_eq!(syntax.pictures().len(), 4);
     let gop0_idx = syntax.pictures()[1].gop_index();
     let gop1_idx = syntax.pictures()[3].gop_index();
-    assert_ne!(gop0_idx, gop1_idx);
+    assert_eq!(gop0_idx, 0);
+    assert_eq!(gop1_idx, 1);
 
     let mut desired: Vec<_> = decode(&source)
         .unwrap()
@@ -287,4 +292,250 @@ fn public_reexports_are_accessible_from_crate_root() {
     let _: Option<CodecError> = None;
     let _: Option<InterError> = None;
     let _: Option<ManifestError> = None;
+}
+
+#[test]
+fn dense_start_codes_under_small_limits_return_structured_limit_errors() {
+    // Prefix with a valid 32x16 sequence header + picture start, then flood
+    // with thousands of slice start codes (0x00 0x00 0x01 0x01).
+    let params = IntraPictureParams::new(
+        32,
+        16,
+        ChromaFormat::Yuv420,
+        true,
+        0,
+        false,
+        false,
+        false,
+        true,
+    );
+    let mut dense =
+        encode_intra_picture(&sample_frame(32, 16, ChromaFormat::Yuv420, 1), params, 0, 8).unwrap();
+    // Strip trailing sequence end so the slice codes belong to picture 0.
+    if dense.ends_with(&[0, 0, 1, 0xb7]) {
+        dense.truncate(dense.len() - 4);
+    }
+    for _ in 0..4096 {
+        dense.extend_from_slice(&[0x00, 0x00, 0x01, 0x01]);
+    }
+
+    let mut limits = Limits::default();
+    limits.max_slices = 2;
+    assert!(matches!(
+        parse_syntax_with_limits(&dense, limits),
+        Err(SyntaxError::LimitExceeded {
+            limit: "max_slices",
+            ..
+        })
+    ));
+    assert!(matches!(
+        census_with_limits(&dense, limits),
+        Err(CensusError::LimitExceeded {
+            limit: "max_slices",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_with_limits(&dense, limits),
+        Err(DecodeError::LimitExceeded {
+            limit: "max_slices",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn rewrite_enforces_restrictive_limits_against_previously_parsed_syntax() {
+    let params = IntraPictureParams::new(
+        32,
+        16,
+        ChromaFormat::Yuv420,
+        true,
+        0,
+        false,
+        false,
+        false,
+        true,
+    );
+    let stream =
+        encode_i_then_p_copy(&sample_frame(32, 16, ChromaFormat::Yuv420, 0), params, 8).unwrap();
+    let syntax = parse_syntax(&stream).unwrap();
+    let desired: Vec<_> = decode(&stream)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.frame)
+        .collect();
+
+    let mut lim_input = Limits::default();
+    lim_input.max_input_bytes = stream.len() - 1;
+    let mut lim_pictures = Limits::default();
+    lim_pictures.max_pictures = 1;
+    let mut lim_slices = Limits::default();
+    lim_slices.max_slices = 1;
+    let mut lim_width = Limits::default();
+    lim_width.max_width = 16;
+    let mut lim_height = Limits::default();
+    lim_height.max_height = 8;
+
+    for (limits, expected_limit) in [
+        (lim_input, "max_input_bytes"),
+        (lim_pictures, "max_pictures"),
+        (lim_slices, "max_slices"),
+        (lim_width, "max_width"),
+        (lim_height, "max_height"),
+    ] {
+        assert!(matches!(
+            rewrite_display_frames_with_forced_rows_and_limits(&stream, &syntax, &desired, &[], limits),
+            Err(RewriteError::LimitExceeded { limit, .. }) if limit == expected_limit
+        ));
+        assert!(matches!(
+            rewrite_display_frames_with_gop_budgets_and_limits(&stream, &syntax, &desired, &[], &[], limits),
+            Err(RewriteError::LimitExceeded { limit, .. }) if limit == expected_limit
+        ));
+    }
+}
+
+#[test]
+fn undersized_frame_buffer_plane_returns_structured_geometry_error() {
+    let params = IntraPictureParams::new(
+        32,
+        16,
+        ChromaFormat::Yuv420,
+        true,
+        0,
+        false,
+        false,
+        false,
+        true,
+    );
+    let stream =
+        encode_i_then_p_copy(&sample_frame(32, 16, ChromaFormat::Yuv420, 0), params, 8).unwrap();
+    let mut desired: Vec<_> = decode(&stream)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.frame)
+        .collect();
+
+    // Keep valid 32x16 metadata on the P-picture target, but replace its luma
+    // plane with an undersized 4x4 Plane (which previously panicked inside
+    // rate-distortion fallback).
+    desired[1].y = Plane::new(4, 4);
+    assert!(matches!(
+        rewrite_display_frames(&stream, &desired),
+        Err(RewriteError::FrameGeometry {
+            picture: 1,
+            display: 1
+        })
+    ));
+
+    // Low-level encoders also reject undersized planes with EncodeError::Geometry.
+    assert!(matches!(
+        encode_intra_slice(
+            &desired[1],
+            IntraSliceParams::defaults(PictureCodingType::Intra, 32, 16, ChromaFormat::Yuv420),
+            0,
+            8,
+        ),
+        Err(EncodeError::Geometry)
+    ));
+    let mut recon = desired[0].clone();
+    let motions = [
+        FrameMotion::forward(MotionVectorPel::new(0, 0)),
+        FrameMotion::forward(MotionVectorPel::new(0, 0)),
+    ];
+    assert!(matches!(
+        encode_inter_slice(
+            &desired[1],
+            &mut recon,
+            ReferenceFrames::forward_only(&desired[0]),
+            InterSliceParams::defaults(PictureCodingType::Predictive, 32, 16),
+            0,
+            8,
+            &motions,
+        ),
+        Err(EncodeError::Geometry)
+    ));
+}
+
+#[test]
+fn sequence_end_plus_explicit_gop_header_coalesces_to_contiguous_gop_indices() {
+    let params = IntraPictureParams::new(
+        32,
+        16,
+        ChromaFormat::Yuv420,
+        true,
+        0,
+        false,
+        false,
+        false,
+        true,
+    );
+    let gop0 =
+        encode_i_then_p_copy(&sample_frame(32, 16, ChromaFormat::Yuv420, 0), params, 8).unwrap();
+    let gop1 =
+        encode_i_then_p_copy(&sample_frame(32, 16, ChromaFormat::Yuv420, 11), params, 8).unwrap();
+    assert!(gop0.ends_with(&[0x00, 0x00, 0x01, 0xb7]));
+
+    // Insert an explicit 8-byte MPEG-2 group_of_pictures_header (0x000001b8)
+    // immediately before the first picture of the second sequence.
+    let gop1_first_pic = gop1
+        .windows(4)
+        .position(|w| w == [0x00, 0x00, 0x01, 0x00])
+        .unwrap();
+    let gop_header: [u8; 8] = [0x00, 0x00, 0x01, 0xb8, 0x00, 0x08, 0x00, 0x40];
+
+    let mut source = Vec::with_capacity(gop0.len() + gop1.len() + gop_header.len());
+    source.extend_from_slice(&gop0);
+    source.extend_from_slice(&gop1[..gop1_first_pic]);
+    source.extend_from_slice(&gop_header);
+    source.extend_from_slice(&gop1[gop1_first_pic..]);
+
+    let syntax = parse_syntax(&source).unwrap();
+    assert_eq!(syntax.pictures().len(), 4);
+    assert_eq!(syntax.pictures()[0].gop_index(), 0);
+    assert_eq!(syntax.pictures()[1].gop_index(), 0);
+    assert_eq!(syntax.pictures()[2].gop_index(), 1);
+    assert_eq!(syntax.pictures()[3].gop_index(), 1);
+    assert_eq!(
+        syntax
+            .pictures()
+            .iter()
+            .map(|p| p.display_index())
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+
+    // Overflow picture 3 (in GOP 1) and apply a GopBudget specifically to GOP 1.
+    let mut desired: Vec<_> = decode(&source)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.frame)
+        .collect();
+    for y in 0..16 {
+        for x in 0..32 {
+            desired[3]
+                .y
+                .put_sample(x, y, if (x + y) % 2 == 0 { 16 } else { 235 });
+        }
+    }
+    let fixed = rewrite_display_frames(&source, &desired).unwrap();
+    assert_eq!(fixed.report.omitted_pictures.len(), 1);
+    let extra = fixed.report.omitted_pictures[0].minimum_encoded_bytes
+        - fixed.report.omitted_pictures[0].allocation_bytes;
+
+    let rewritten = rewrite_display_frames_with_gop_budgets(
+        &source,
+        &syntax,
+        &desired,
+        &[],
+        &[GopBudget {
+            gop_index: 1,
+            extra_bytes: extra,
+        }],
+    )
+    .unwrap();
+    assert!(rewritten.report.omitted_pictures.is_empty());
+    assert_eq!(rewritten.report.gop_expansions.len(), 1);
+    assert_eq!(rewritten.report.gop_expansions[0].gop_index, 1);
+    assert_eq!(decode(&rewritten.bytes).unwrap().len(), 4);
 }

@@ -14,7 +14,7 @@ use oxideav_mpeg12video::mpeg2_macroblock_blocks::{block_component, block_count}
 use oxideav_mpeg12video::sequence_extension::ChromaFormat;
 use oxideav_mpeg12video::stream_writer::write_slice_header_in;
 
-use crate::limits::quantiser_matrix_is_valid;
+use crate::limits::{frame_planes_match_coded_geometry, quantiser_matrix_is_valid};
 use crate::{FrameBuffer, PictureCodingType};
 
 #[derive(Debug, thiserror::Error)]
@@ -99,12 +99,13 @@ pub fn encode_intra_slice(
     if !params.frame_pred_frame_dct {
         return Err(EncodeError::FieldDct);
     }
-    if params.width == 0
-        || params.height == 0
-        || frame.width != params.width
-        || frame.height != params.height
-        || frame.chroma_format != params.chroma_format
-    {
+    if !frame_planes_match_coded_geometry(
+        frame,
+        params.width,
+        params.height,
+        params.chroma_format,
+        true,
+    ) {
         return Err(EncodeError::Geometry);
     }
     if !quantiser_matrix_is_valid(params.intra_weight) {

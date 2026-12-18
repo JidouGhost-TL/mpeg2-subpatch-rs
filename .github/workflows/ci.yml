@@ -44,3 +44,6 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets
+
+      - name: Doctests
+        run: cargo test --doc

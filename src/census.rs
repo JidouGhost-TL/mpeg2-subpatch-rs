@@ -74,11 +74,11 @@ pub fn census_with_limits(bytes: &[u8], limits: Limits) -> Result<StreamCensus, 
             max: limits.max_input_bytes,
         });
     }
-    let codes: Vec<_> = start_codes(bytes).collect();
+    let mut iter = start_codes(bytes).peekable();
     let mut active_sequence: Option<Mpeg2Sequence> = None;
     let mut result = StreamCensus::default();
 
-    for (code_index, &(offset, code)) in codes.iter().enumerate() {
+    while let Some((offset, code)) = iter.next() {
         if code == 0xb3 {
             let sequence = Mpeg2Sequence::from_buf(&bytes[offset..])?;
             let width = usize::from(sequence.horizontal_size);
@@ -113,11 +113,37 @@ pub fn census_with_limits(bytes: &[u8], limits: Limits) -> Result<StreamCensus, 
         let sequence = active_sequence
             .as_ref()
             .ok_or(CensusError::MissingSequence { offset })?;
-        let boundary = codes[code_index + 1..]
-            .iter()
-            .find(|(_, code)| matches!(code, 0x00 | 0xb3 | 0xb7 | 0xb8))
-            .map(|(at, _)| *at)
-            .unwrap_or(bytes.len());
+        let mut slice_codes = Vec::new();
+        let mut seen_slices = result.slices;
+        let boundary = loop {
+            match iter.peek().copied() {
+                Some((at, 0x00 | 0xb3 | 0xb7 | 0xb8)) => {
+                    break at;
+                }
+                Some((at, next_code)) => {
+                    iter.next();
+                    if (1..=0xaf).contains(&next_code) {
+                        seen_slices = seen_slices.saturating_add(1);
+                        if seen_slices > limits.max_slices {
+                            return Err(CensusError::LimitExceeded {
+                                limit: "max_slices",
+                                actual: seen_slices,
+                                max: limits.max_slices,
+                            });
+                        }
+                        slice_codes
+                            .try_reserve(1)
+                            .map_err(|_| CensusError::LimitExceeded {
+                                limit: "max_slices",
+                                actual: seen_slices,
+                                max: limits.max_slices,
+                            })?;
+                        slice_codes.push((at, next_code));
+                    }
+                }
+                None => break bytes.len(),
+            }
+        };
         let picture_end = (boundary + 4).min(bytes.len());
         let picture = &bytes[offset..picture_end];
         let (header, extension) = Mpeg2PictureHeader::parse_with_extension(picture)?;
@@ -132,19 +158,6 @@ pub fn census_with_limits(bytes: &[u8], limits: Limits) -> Result<StreamCensus, 
 
         let mb_width = usize::from(sequence.horizontal_size).div_ceil(16) as u32;
         let slice_context = SliceContext::non_scalable(u32::from(sequence.vertical_size));
-        let slice_codes: Vec<_> = codes[code_index + 1..]
-            .iter()
-            .take_while(|(at, _)| *at < boundary)
-            .filter(|(_, code)| (1..=0xaf).contains(code))
-            .copied()
-            .collect();
-        if result.slices.saturating_add(slice_codes.len()) > limits.max_slices {
-            return Err(CensusError::LimitExceeded {
-                limit: "max_slices",
-                actual: result.slices.saturating_add(slice_codes.len()),
-                max: limits.max_slices,
-            });
-        }
         for (slice_index, (slice_at, _)) in slice_codes.iter().enumerate() {
             let next = slice_codes
                 .get(slice_index + 1)

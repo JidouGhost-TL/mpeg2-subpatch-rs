@@ -63,6 +63,7 @@ fn preflight_decode_limits(bytes: &[u8], limits: Limits) -> Result<(), DecodeErr
     }
     let mut active_frame_bytes = 0usize;
     let mut pictures = 0usize;
+    let mut slices = 0usize;
     let mut total_decoded_bytes = 0usize;
     for (offset, code) in start_codes(bytes) {
         if code == 0xb3 {
@@ -108,6 +109,15 @@ fn preflight_decode_limits(bytes: &[u8], limits: Limits) -> Result<(), DecodeErr
                     limit: "max_decoded_bytes",
                     actual: total_decoded_bytes,
                     max: limits.max_decoded_bytes,
+                });
+            }
+        } else if (1..=0xaf).contains(&code) {
+            slices = slices.saturating_add(1);
+            if slices > limits.max_slices {
+                return Err(DecodeError::LimitExceeded {
+                    limit: "max_slices",
+                    actual: slices,
+                    max: limits.max_slices,
                 });
             }
         }

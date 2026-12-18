@@ -387,7 +387,7 @@ pub fn parse_syntax_with_limits(bytes: &[u8], limits: Limits) -> Result<StreamSy
             max: limits.max_input_bytes,
         });
     }
-    let codes: Vec<_> = start_codes(bytes).collect();
+    let mut iter = start_codes(bytes).peekable();
     let mut active_sequence: Option<Mpeg2Sequence> = None;
     let mut active_matrices: Option<QuantiserMatrixState> = None;
     let mut pictures = Vec::new();
@@ -395,18 +395,20 @@ pub fn parse_syntax_with_limits(bytes: &[u8], limits: Limits) -> Result<StreamSy
     let mut gop_epoch = 0usize;
     let mut saw_gop = false;
     let mut saw_sequence_end = false;
+    let mut pending_gop_advance = false;
     let mut total_slices = 0usize;
 
-    for (code_index, &(offset, code)) in codes.iter().enumerate() {
+    while let Some((offset, code)) = iter.next() {
         if code == 0xb7 {
             if !pictures.is_empty() {
                 saw_sequence_end = true;
+                pending_gop_advance = true;
             }
             continue;
         }
         if code == 0xb8 {
             if saw_gop || !pictures.is_empty() {
-                gop_epoch += 1;
+                pending_gop_advance = true;
             }
             saw_gop = true;
             continue;
@@ -444,17 +446,46 @@ pub fn parse_syntax_with_limits(bytes: &[u8], limits: Limits) -> Result<StreamSy
             });
         }
         if saw_sequence_end {
-            gop_epoch += 1;
             sequence_ends_before.push(pictures.len());
             saw_sequence_end = false;
+        }
+        if pending_gop_advance {
+            gop_epoch += 1;
+            pending_gop_advance = false;
         }
         let sequence = active_sequence
             .as_ref()
             .ok_or(SyntaxError::MissingSequence { offset })?;
-        let boundary = codes[code_index + 1..]
-            .iter()
-            .find(|(_, code)| matches!(code, 0x00 | 0xb3 | 0xb7 | 0xb8))
-            .map_or(bytes.len(), |(at, _)| *at);
+        let mut slice_codes = Vec::new();
+        let boundary = loop {
+            match iter.peek().copied() {
+                Some((at, 0x00 | 0xb3 | 0xb7 | 0xb8)) => {
+                    break at;
+                }
+                Some((at, next_code)) => {
+                    iter.next();
+                    if (1..=0xaf).contains(&next_code) {
+                        total_slices = total_slices.saturating_add(1);
+                        if total_slices > limits.max_slices {
+                            return Err(SyntaxError::LimitExceeded {
+                                limit: "max_slices",
+                                actual: total_slices,
+                                max: limits.max_slices,
+                            });
+                        }
+                        slice_codes
+                            .try_reserve(1)
+                            .map_err(|_| SyntaxError::LimitExceeded {
+                                limit: "max_slices",
+                                actual: total_slices,
+                                max: limits.max_slices,
+                            })?;
+                        slice_codes.push((at, next_code));
+                    }
+                }
+                None => break bytes.len(),
+            }
+        };
         let decode_end = (boundary + 4).min(bytes.len());
         let picture_bytes = &bytes[offset..decode_end];
         let (header, extension) = Mpeg2PictureHeader::parse_with_extension(picture_bytes)?;
@@ -470,21 +501,14 @@ pub fn parse_syntax_with_limits(bytes: &[u8], limits: Limits) -> Result<StreamSy
         )?;
         let matrices = *matrices;
         let slice_context = SliceContext::non_scalable(u32::from(sequence.vertical_size));
-        let slice_codes: Vec<_> = codes[code_index + 1..]
-            .iter()
-            .take_while(|(at, _)| *at < boundary)
-            .filter(|(_, code)| (1..=0xaf).contains(code))
-            .copied()
-            .collect();
-        total_slices = total_slices.saturating_add(slice_codes.len());
-        if total_slices > limits.max_slices {
-            return Err(SyntaxError::LimitExceeded {
+        let mut slices = Vec::new();
+        slices
+            .try_reserve_exact(slice_codes.len())
+            .map_err(|_| SyntaxError::LimitExceeded {
                 limit: "max_slices",
                 actual: total_slices,
                 max: limits.max_slices,
-            });
-        }
-        let mut slices = Vec::with_capacity(slice_codes.len());
+            })?;
         for (slice_index, (slice_at, _)) in slice_codes.iter().enumerate() {
             let next = slice_codes
                 .get(slice_index + 1)

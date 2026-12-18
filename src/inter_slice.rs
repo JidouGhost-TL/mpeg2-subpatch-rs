@@ -19,7 +19,7 @@ use oxideav_mpeg12video::pmv::vector_range;
 use oxideav_mpeg12video::sequence_extension::ChromaFormat;
 use oxideav_mpeg12video::stream_writer::write_slice_header_in;
 
-use crate::limits::quantiser_matrix_is_valid;
+use crate::limits::{frame_planes_match_coded_geometry, quantiser_matrix_is_valid};
 use crate::{EncodeError, FrameBuffer, FrameMotion, PictureCodingType, ReferenceFrames};
 
 /// Picture state needed to rewrite one frame-predicted 4:2:0 inter slice.
@@ -150,15 +150,21 @@ fn encode_inter_slice_impl(
     if !params.frame_pred_frame_dct {
         return Err(EncodeError::FieldDct);
     }
-    if params.width == 0
-        || params.height == 0
-        || params.chroma_format != ChromaFormat::Yuv420
-        || target.width != params.width
-        || target.height != params.height
-        || target.chroma_format != params.chroma_format
-        || reconstruction.width != params.width
-        || reconstruction.height != params.height
-        || reconstruction.chroma_format != params.chroma_format
+    if params.chroma_format != ChromaFormat::Yuv420
+        || !frame_planes_match_coded_geometry(
+            target,
+            params.width,
+            params.height,
+            params.chroma_format,
+            true,
+        )
+        || !frame_planes_match_coded_geometry(
+            reconstruction,
+            params.width,
+            params.height,
+            params.chroma_format,
+            true,
+        )
     {
         return Err(EncodeError::Geometry);
     }
@@ -384,6 +390,24 @@ pub(crate) fn select_inter_slice_motions(
     mb_row: usize,
     motions: &[FrameMotion],
 ) -> Result<Vec<FrameMotion>, EncodeError> {
+    if params.chroma_format != ChromaFormat::Yuv420
+        || !frame_planes_match_coded_geometry(
+            target,
+            params.width,
+            params.height,
+            params.chroma_format,
+            true,
+        )
+        || !frame_planes_match_coded_geometry(
+            reconstruction,
+            params.width,
+            params.height,
+            params.chroma_format,
+            true,
+        )
+    {
+        return Err(EncodeError::Geometry);
+    }
     if !quantiser_matrix_is_valid(params.non_intra_weight) {
         return Err(EncodeError::ZeroQuantiserWeight);
     }

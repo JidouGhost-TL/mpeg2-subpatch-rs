@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn frame_delta_try_zero_rejects_overflowing_dimensions() {
         assert!(FrameDelta::try_zero(usize::MAX, 2, ChromaFormat::Yuv420).is_none());
-        assert!(FrameDelta::try_zero(1 << 40, 1 << 40, ChromaFormat::Yuv420).is_none());
+        assert!(FrameDelta::try_zero(usize::MAX / 2, 4, ChromaFormat::Yuv420).is_none());
     }
 
     #[test]

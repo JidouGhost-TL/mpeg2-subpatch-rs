@@ -67,3 +67,34 @@ pub(crate) fn coded_mb_rows(height: usize, progressive_sequence: bool) -> usize 
 pub(crate) fn quantiser_matrix_is_valid(matrix: &[[u8; 8]; 8]) -> bool {
     matrix.iter().flatten().all(|&weight| weight != 0)
 }
+
+/// Returns `true` if `frame`'s metadata and all three individual plane
+/// dimensions (`y`, `cb`, `cr`) match the coded geometry for
+/// `(expected_width, expected_height, expected_chroma, progressive_sequence)`.
+pub(crate) fn frame_planes_match_coded_geometry(
+    frame: &crate::FrameBuffer,
+    expected_width: usize,
+    expected_height: usize,
+    expected_chroma: crate::ChromaFormat,
+    progressive_sequence: bool,
+) -> bool {
+    if expected_width == 0
+        || expected_height == 0
+        || frame.width != expected_width
+        || frame.height != expected_height
+        || frame.chroma_format != expected_chroma
+    {
+        return false;
+    }
+    let coded_w = expected_width.div_ceil(16) * 16;
+    let coded_h = coded_mb_rows(expected_height, progressive_sequence) * 16;
+    let (shift_x, shift_y) = oxideav_mpeg12video::frame_assembly::chroma_shift(expected_chroma);
+    let coded_cw = coded_w >> shift_x;
+    let coded_ch = coded_h >> shift_y;
+    frame.y.width() == coded_w
+        && frame.y.height() == coded_h
+        && frame.cb.width() == coded_cw
+        && frame.cb.height() == coded_ch
+        && frame.cr.width() == coded_cw
+        && frame.cr.height() == coded_ch
+}
